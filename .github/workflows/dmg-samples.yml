@@ -1,0 +1,173 @@
+# Makes disk images with Apple's own tools, on a Mac of GitHub, and gives them as one download.
+# Everything in them is made up here. Goes in `.github/workflows/` of a repository.
+name: dmg-samples
+
+on: workflow_dispatch
+
+permissions: {}
+
+jobs:
+  make:
+    strategy:
+      fail-fast: false
+      matrix:
+        # Two systems: the older may still write what the newer dropped, and only 26 makes ASIF.
+        os: [macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - name: Write the tool that compresses files as the system does
+        run: |
+          cat > pack.c <<'EOF'
+          // pack KIND FILE: turns FILE into one compressed by the file system (decmpfs), with the
+          // encoders of Apple, and keeps it only if the system reads the same bytes back.
+          #include <compression.h>
+          #include <fcntl.h>
+          #include <stdint.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <sys/stat.h>
+          #include <sys/xattr.h>
+          #include <unistd.h>
+          #define CHUNK 65536
+          #define SHOW 0x20 /* XATTR_SHOWCOMPRESSION */
+
+          static size_t piece(int kind, const uint8_t *in, size_t len, uint8_t *out, size_t room) {
+              if (kind <= 10 && kind >= 9) { out[0] = 0xCC; memcpy(out + 1, in, len); return len + 1; }
+              int how = kind <= 8 ? 0x900 /* LZVN */ : kind <= 12 ? 0x801 /* LZFSE */ : 0x702; /* LZBITMAP */
+              return compression_encode_buffer(out, room, in, len, NULL, (compression_algorithm)how);
+          }
+
+          int main(int argc, char **argv) {
+              if (argc != 3) return 2;
+              int kind = atoi(argv[1]);
+              if (kind < 7 || kind > 14) return 2;
+              int f = open(argv[2], O_RDWR);
+              struct stat st;
+              if (f < 0 || fstat(f, &st)) { perror(argv[2]); return 1; }
+              size_t size = (size_t)st.st_size, count = (size + CHUNK - 1) / CHUNK;
+              uint8_t *plain = malloc(size + 1), *back = malloc(size + 1);
+              uint8_t *packed = malloc((count + 1) * 4 + count * 2 * CHUNK + 64);
+              if (!plain || !back || !packed || read(f, plain, size) != (ssize_t)size) return 1;
+
+              uint8_t head[4096] = "fpmc";
+              uint32_t k = (uint32_t)kind; uint64_t s = size;
+              memcpy(head + 4, &k, 4); memcpy(head + 8, &s, 8);
+              size_t held = 16;
+              if (kind % 2) { // in the attribute
+                  size_t n = size <= 3000 ? piece(kind, plain, size, head + 16, sizeof head - 16) : 0;
+                  if (!n || n > 3700) { fprintf(stderr, "kind %d: does not fit\n", kind); unlink(argv[2]); return 1; }
+                  held += n;
+              } else { // in the resource fork: where each piece starts, and then the pieces
+                  uint32_t at = (uint32_t)(count + 1) * 4;
+                  memcpy(packed, &at, 4);
+                  for (size_t i = 0; i < count; i++) {
+                      size_t len = size - i * CHUNK < CHUNK ? size - i * CHUNK : CHUNK;
+                      size_t n = piece(kind, plain + i * CHUNK, len, packed + at, 2 * CHUNK);
+                      if (!n) { fprintf(stderr, "kind %d: not encoded\n", kind); unlink(argv[2]); return 1; }
+                      at += (uint32_t)n;
+                      memcpy(packed + 4 * (i + 1), &at, 4);
+                  }
+                  if (fsetxattr(f, "com.apple.ResourceFork", packed, at, 0, 0)) { perror("fork"); unlink(argv[2]); return 1; }
+              }
+              if (fsetxattr(f, "com.apple.decmpfs", head, held, 0, SHOW) || ftruncate(f, 0) || fchflags(f, UF_COMPRESSED)) {
+                  perror("decmpfs"); unlink(argv[2]); return 1;
+              }
+              close(f);
+              f = open(argv[2], O_RDONLY);
+              if (f < 0 || read(f, back, size) != (ssize_t)size || memcmp(plain, back, size)) {
+                  fprintf(stderr, "kind %d: the system does not read it back\n", kind);
+                  unlink(argv[2]);
+                  return 1;
+              }
+              printf("kind %d: ok\n", kind);
+              return 0;
+          }
+          EOF
+          clang -O1 -Wall -o pack pack.c -lcompression
+
+      - name: Make the images
+        run: |
+          set -u
+          mkdir -p out src
+          sw_vers | tee out/log.txt
+          note() { echo "$*" | tee -a out/log.txt; }
+          # Not every system has every option: what fails is told and the rest goes on.
+          try() { local what="$1"; shift; if "$@" >>out/log.txt 2>&1; then note "OK   $what"; else note "FAIL $what"; fi; }
+
+          # Text that packs well, with parts that repeat at several distances.
+          python3 - <<'EOF'
+          line = b"The quick brown fox jumps over the lazy dog. "
+          long = b"".join(line * 30 + bytes(3000) + bytes(range(256)) * 6 + b"%06d\n" % n for n in range(60))
+          open("src/long.txt", "wb").write(long)
+          open("src/short.txt", "wb").write(b"A short text, a short text, a short one. " * 40)
+          EOF
+
+          fill() {
+            local v="$1"
+            mkdir -p "$v/folder/inside" "$v/compressed"
+            cp src/long.txt src/short.txt "$v/folder/"
+            : > "$v/empty"
+            echo "accents" > "$v/folder/inside/Áçãõ.txt"
+            ln -s folder/short.txt "$v/link"
+            echo "with attributes" > "$v/attributes"
+            xattr -w com.example.note "a small attribute" "$v/attributes"
+            echo "with a resource" > "$v/resource"
+            echo "the resource fork" > "$v/resource/..namedfork/rsrc"
+            ditto --hfsCompression src/long.txt "$v/compressed/ditto-long" || note "FAIL ditto on $v"
+            ditto --hfsCompression src/short.txt "$v/compressed/ditto-short" || note "FAIL ditto on $v"
+            local k
+            for k in 7 8 9 10 11 12 13 14; do
+              if [ $((k % 2)) = 1 ]; then cp src/short.txt "$v/compressed/type-$k"; else cp src/long.txt "$v/compressed/type-$k"; fi
+              try "type $k on $v" ./pack "$k" "$v/compressed/type-$k"
+            done
+          }
+
+          mkdir -p mnt
+          for fs in APFS HFS+; do
+            n=$(echo "$fs" | tr -d '+' | tr 'A-Z' 'a-z')
+            hdiutil create -size 40m -fs "$fs" -volname "Samples" -type UDIF "$n-master.dmg"
+            hdiutil attach "$n-master.dmg" -nobrowse -mountpoint "$PWD/mnt"
+            fill "$PWD/mnt"
+            sync
+            hdiutil detach "$PWD/mnt" || { sleep 5; hdiutil detach "$PWD/mnt" -force; }
+            # The sums are of what the system reads from the finished volume.
+            hdiutil attach "$n-master.dmg" -readonly -nobrowse -mountpoint "$PWD/mnt"
+            (cd mnt && find . -type f -not -path './.*' -print0 | sort -z | xargs -0 shasum -a 256) > "out/$n-expected.txt"
+            hdiutil detach "$PWD/mnt" || { sleep 5; hdiutil detach "$PWD/mnt" -force; }
+
+            # Stored, ADC, zlib, bzip2, LZFSE, LZMA, and the ones that grow.
+            for f in UDRO UDCO UDZO UDBZ ULFO ULMO UDSP UDSB; do
+              try "$n $f" hdiutil convert "$n-master.dmg" -format "$f" -o "out/$n-$f"
+            done
+            for e in AES-128 AES-256; do
+              try "$n $e" bash -c "printf senha | hdiutil convert $n-master.dmg -format UDZO -encryption $e -stdinpass -o out/$n-UDZO-$e"
+            done
+            for l in SPUD GPTSPUD MBRSPUD NONE; do
+              try "$n layout $l" hdiutil create -srcfolder src -fs "$fs" -volname "Samples" -layout "$l" -format UDZO "out/$n-layout-$l.dmg"
+            done
+            try "$n segments" hdiutil segment -segmentSize 20k -o "out/$n-segments" "out/$n-UDZO.dmg"
+          done
+
+          try "APFS encrypted" bash -c 'printf senha | hdiutil create -size 40m -fs APFS -volname Samples -type UDIF -encryption AES-256 -stdinpass out/apfs-whole-encrypted.dmg'
+          for fs in "MS-DOS FAT16" "ExFAT"; do
+            try "$fs" hdiutil create -size 20m -fs "$fs" -volname SAMPLES -format UDZO -srcfolder src "out/not-read-$(echo "$fs" | tr -d ' -').dmg"
+          done
+          try "ISO and Joliet" hdiutil makehybrid -iso -joliet -o out/iso-joliet.cdr.iso src
+          try "UDF" hdiutil makehybrid -udf -o out/not-read-udf.cdr.iso src
+          for i in out/*.cdr.iso; do [ -e "$i" ] && mv "$i" "${i%.iso}"; done
+          try "ASIF" diskutil image create blank --format ASIF --size 100m --volumeName Samples --fs APFS out/apfs.asif
+
+          shopt -s nullglob
+          for i in out/*UD??.dmg out/*UL??.dmg; do try "verify $i" hdiutil verify "$i"; done
+          ls -l out | tee -a out/log.txt
+          # The bundles are folders, and names and holes are safer inside of one file.
+          tar -czf "dmg-${{ matrix.os }}.tar.gz" out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dmg-${{ matrix.os }}
+          path: dmg-${{ matrix.os }}.tar.gz
+          compression-level: 0
+          retention-days: 7
