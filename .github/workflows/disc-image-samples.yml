@@ -1,0 +1,599 @@
+# Makes images of discs and disks with the tools of each system, and gives them as downloads.
+# Everything in them is made up here. Goes in `.github/workflows/` of a repository.
+# What a system cannot make is told in the `log.txt` of its download, and the rest goes on.
+name: disc-image-samples
+
+on: workflow_dispatch
+
+permissions: {}
+
+env:
+  # The files of every image. `python source.py FOLDER`
+  SOURCE: |
+    import os, random, sys
+    root = sys.argv[1]
+    deep = "one/two/three/four/five/six/seven/eight/nine/ten"
+    for folder in ("", "folder", "Größe", deep):
+        os.makedirs(os.path.join(root, folder), exist_ok=True)
+    def put(name, data):
+        with open(os.path.join(root, name), "wb") as f:
+            f.write(data)
+    put("empty.txt", b"")
+    put("zeros.bin", bytes(200000))
+    put("folder/text.txt", b"".join(b"line %d of the text\n" % n for n in range(1, 20001)))
+    put("folder/noise.bin", random.Random(1).randbytes(100000))
+    put("a name that is longer than what the first level allows.text", b"long\n")
+    put("Größe/Datei mit Ü.txt", b"wide\n")
+    put(deep + "/deep.txt", b"deep\n")
+  # What every script of a Unix begins with.
+  SHARED: |
+    # GitHub stops at the first error; here what fails is told, and the rest goes on.
+    set +e -u
+    export LC_ALL=C.UTF-8
+    mkdir -p out mnt
+    note() { echo "$*" | tee -a out/log.txt; }
+    try() { local what="$1"; shift; if "$@" >>out/log.txt 2>&1; then note "OK   $what"; else note "FAIL $what"; fi; }
+    # A tree that can be opened by all, and the sums of what is in it.
+    sums() { (cd "$1" && find . -type f -print0 | sort -z | xargs -0 "${SUM[@]}") > "$2"; }
+    if command -v sha256sum >/dev/null; then SUM=(sha256sum); else SUM=(shasum -a 256); fi
+
+jobs:
+  # Stages 1, 3, 4, 8 and 9: ISO, CD, UDF, old SquashFS, CSO, ZSO and CHD.
+  linux-discs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Tools
+        run: |
+          printf '%s\n' "$SOURCE" > source.py; printf '%s\n' "$SHARED" > shared.sh
+          . ./shared.sh
+          python3 source.py src; sums src out/expected.txt
+          sudo apt-get update -q
+          for p in genisoimage xorriso zisofs-tools isolinux syslinux-common udftools mame-tools \
+                   cmake build-essential zlib1g-dev liblz4-dev libuv1-dev pkg-config ffmpeg \
+                   "linux-modules-extra-$(uname -r)"; do
+            try "install $p" sudo apt-get install -yq --no-install-recommends "$p"
+          done
+
+      - name: ISO 9660
+        run: |
+          . ./shared.sh
+          mkdir -p out/iso
+          # Links, and a file over what one extent of 2 GiB would be is left out: it is only zeros.
+          cp -a src unix; ln -s folder/text.txt unix/link; ln -s ../src unix/outside
+          dd if=/dev/urandom of=efi.img bs=1K count=64 status=none
+          mkfs.fat -C efi-fat.img 1440 >/dev/null
+          for l in 1 2 3 4; do try "genisoimage level $l" genisoimage -quiet -iso-level $l -o out/iso/geniso-level$l.iso -D src; done
+          try "genisoimage rr joliet" genisoimage -quiet -R -J -joliet-long -o out/iso/geniso-rr-joliet.iso unix
+          try "genisoimage udf bridge" genisoimage -quiet -R -J -udf -o out/iso/geniso-udf.iso src
+          try "genisoimage hfs hybrid" genisoimage -quiet -R -J -hfs -o out/iso/geniso-hfs.iso src
+          try "genisoimage apple" genisoimage -quiet -apple -R -o out/iso/geniso-apple.iso src
+          # A list only one of the trees has.
+          try "genisoimage hidden" genisoimage -quiet -R -J -hide-joliet noise.bin -hide text.txt -o out/iso/geniso-hidden.iso src
+          mkzftree src packed && try "zisofs 1" genisoimage -quiet -R -z -o out/iso/geniso-zisofs.iso packed
+          for block in 32k 64k 128k; do
+            try "xorriso zisofs $block" xorriso -zisofs level=9:block_size=$block -outdev out/iso/xorriso-zisofs-$block.iso -map unix / -set_filter_r --zisofs / --
+          done
+          try "xorriso zisofs 2" xorriso -zisofs level=9:block_size=128k:version_2=on:bpt_target=-1 -outdev out/iso/xorriso-zisofs2.iso -map unix / -set_filter_r --zisofs / --
+          # Three sessions in one image: the last one is what counts.
+          try "session 1" xorriso -outdev out/iso/xorriso-sessions.iso -blank as_needed -map src/folder /first -commit
+          for n in 2 3; do
+            echo "session $n" > "session$n.txt"
+            try "session $n" xorriso -dev "stdio:out/iso/xorriso-sessions.iso" -map "session$n.txt" "/session$n.txt" -commit
+          done
+          mkdir boot; cp /usr/lib/ISOLINUX/isolinux.bin boot/; cp /usr/lib/syslinux/modules/bios/ldlinux.c32 boot/
+          cp -a src hybrid; cp -a boot hybrid/isolinux; cp efi-fat.img hybrid/efi.img
+          try "isohybrid mbr" xorriso -as mkisofs -R -J -o out/iso/isohybrid-mbr.iso -b isolinux/isolinux.bin -c isolinux/boot.cat \
+            -no-emul-boot -boot-load-size 4 -boot-info-table -isohybrid-mbr /usr/lib/ISOLINUX/isohdpfx.bin hybrid
+          try "isohybrid gpt apm" xorriso -as mkisofs -R -J -o out/iso/isohybrid-gpt-apm.iso -b isolinux/isolinux.bin -c isolinux/boot.cat \
+            -no-emul-boot -boot-load-size 4 -boot-info-table -eltorito-alt-boot -e efi.img -no-emul-boot -isohybrid-gpt-basdat -isohybrid-apm-hfsplus \
+            -isohybrid-mbr /usr/lib/ISOLINUX/isohdpfx.bin hybrid
+          try "partition offset" xorriso -as mkisofs -R -partition_offset 16 -o out/iso/partition-offset.iso \
+            -append_partition 2 0xef efi-fat.img -appended_part_as_gpt src
+          try "boot hidden" xorriso -as mkisofs -R -o out/iso/boot-appended.iso -append_partition 2 0xef efi-fat.img \
+            -e --interval:appended_partition_2:all:: -no-emul-boot src
+          try "hfs+ hybrid" xorriso -as mkisofs -R -hfsplus -o out/iso/xorriso-hfsplus.iso src
+
+      - name: UDF
+        run: |
+          . ./shared.sh
+          mkdir -p out/udf
+          sudo modprobe udf >>out/log.txt 2>&1 || true
+          # mkudffs stops at 2.01 with files; 2.50 and 2.60 are of the other systems.
+          for rev in 0x0102 0x0150 0x0200 0x0201; do for media in hd dvd dvdrw; do for block in 512 2048; do
+            i=out/udf/udf-$rev-$media-$block.img
+            truncate -s 12M $i
+            try "mkudffs $rev $media $block" mkudffs --udfrev=$rev --media-type=$media --blocksize=$block --label=SAMPLES $i || continue
+            if sudo mount -t udf -o loop,rw,bs=$block $i mnt 2>>out/log.txt; then
+              try "fill $i" sudo cp -r src/. mnt/; sync; sudo umount mnt
+            else note "FAIL mount $i"; fi
+          done; done; done
+          for media in cdrw cdr worm bdr; do
+            i=out/udf/empty-$media.img; truncate -s 12M $i
+            try "mkudffs empty $media" mkudffs --media-type=$media --label=SAMPLES $i
+          done
+
+      - name: CD images, CSO, ZSO and CHD
+        run: |
+          . ./shared.sh
+          mkdir -p out/cd out/chd out/cso build
+          genisoimage -quiet -R -J -o plain.iso src
+          # Two tones, for the tracks of sound.
+          for n in 1 2; do ffmpeg -loglevel error -y -f lavfi -i "sine=frequency=$((n * 440)):duration=5" -ar 44100 -ac 2 "tone$n.wav"; done
+          python3 - <<'EOF'
+          import wave
+          # Sound alone, in one file of raw sectors.
+          raw = b""
+          starts = []
+          for n in (1, 2):
+              data = wave.open(f"tone{n}.wav").readframes(1 << 30)
+              data += bytes(-len(data) % 2352)
+              starts.append(len(raw) // 2352)
+              raw += data
+          open("out/cd/audio.bin", "wb").write(raw)
+          def msf(n): return f"{n // 4500:02}:{n // 75 % 60:02}:{n % 75:02}"
+          open("out/cd/audio.cue", "w").write('FILE "audio.bin" BINARY\n' + "".join(
+              f"  TRACK {n + 1:02} AUDIO\n    INDEX 01 {msf(at)}\n" for n, at in enumerate(starts)))
+          # A track of data and two of sound, each in its file.
+          open("out/cd/mixed.cue", "w").write('FILE "mixed.iso" BINARY\n  TRACK 01 MODE1/2048\n    INDEX 01 00:00:00\n'
+              + "".join(f'FILE "tone{n}.wav" WAVE\n  TRACK {n + 1:02} AUDIO\n    PREGAP 00:02:00\n    INDEX 01 00:00:00\n' for n in (1, 2)))
+          EOF
+          cp plain.iso out/cd/mixed.iso; cp tone1.wav tone2.wav out/cd/
+          cd build
+          # Built from their sources, in this machine that is thrown away.
+          try2() { cd "$GITHUB_WORKSPACE"; . ./shared.sh; try "$@"; cd build; }
+          try2 "get mkpsxiso" git clone -q --depth 1 --recursive https://github.com/Lameguy64/mkpsxiso build/mkpsxiso
+          try2 "build mkpsxiso" bash -c 'cmake -S build/mkpsxiso -B build/psx -DCMAKE_BUILD_TYPE=Release && cmake --build build/psx -j4'
+          try2 "get img4dc" git clone -q --depth 1 https://github.com/Kazade/img4dc build/img4dc
+          try2 "build img4dc" bash -c 'cmake -S build/img4dc -B build/dc -DCMAKE_POLICY_VERSION_MINIMUM=3.5 && cmake --build build/dc -j4'
+          try2 "get maxcso" git clone -q --depth 1 --recursive https://github.com/unknownbrackets/maxcso build/maxcso
+          try2 "build maxcso" make -C build/maxcso
+          try2 "build cue2ccd" cargo install -q cue2ccd --root build/ccd
+          cd "$GITHUB_WORKSPACE"; . ./shared.sh
+          # Sectors of 2352 bytes, mode 2, with their sums, and sound after them.
+          cat > disc.xml <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <iso_project image_name="out/cd/mode2.bin" cue_sheet="out/cd/mode2.cue">
+            <track type="data">
+              <identifiers system="PLAYSTATION" application="PLAYSTATION" volume="SAMPLES"/>
+              <directory_tree>
+                <file name="TEXT.TXT" source="src/folder/text.txt"/>
+                <dir name="FOLDER"><file name="NOISE.BIN" source="src/folder/noise.bin"/></dir>
+                <dummy sectors="300"/>
+              </directory_tree>
+            </track>
+            <track type="audio" source="tone1.wav"/>
+          </iso_project>
+          EOF
+          psx=$(find build/psx -name mkpsxiso -type f -perm -u+x | head -1)
+          try "mkpsxiso" "${psx:-false}" -y disc.xml
+          sed -i 's#out/cd/##' out/cd/mode2.cue 2>/dev/null || true
+          for t in cdi4dc mds4dc; do
+            tool=$(find build/dc -name $t -type f -perm -u+x | head -1)
+            case $t in cdi4dc) to=out/cd/img4dc.cdi;; *) to=out/cd/img4dc.mds;; esac
+            try "$t" "${tool:-false}" plain.iso $to
+            [ $t = mds4dc ] && { tool2=${tool:-false}; try "mds4dc audio" "$tool2" -a out/cd/img4dc-audio.mds plain.iso; }
+          done
+          try "cue2ccd" bash -c 'cd out/cd && "$GITHUB_WORKSPACE/build/ccd/bin/cue2ccd" mode2.cue'
+          mc=build/maxcso/maxcso
+          for f in cso1 cso2 zso dax; do try "maxcso $f" $mc --format=$f plain.iso -o out/cso/plain.$f; done
+          try "maxcso block 16384" $mc --format=cso1 --block=16384 plain.iso -o out/cso/plain-16k.cso1
+
+          for c in none cdzl cdlz cdfl cdzs; do try "chd cd $c" chdman createcd -f -c $c -i out/cd/mixed.cue -o out/chd/cd-$c.chd; done
+          try "chd cd all" chdman createcd -f -i out/cd/mixed.cue -o out/chd/cd-all.chd
+          try "chd cd mode 2" chdman createcd -f -i out/cd/mode2.cue -o out/chd/cd-mode2.chd
+          for c in none zlib lzma huff flac zstd; do
+            try "chd dvd $c" chdman createdvd -f -c $c -i plain.iso -o out/chd/dvd-$c.chd
+            try "chd raw $c" chdman createraw -f -hs 4096 -us 512 -c $c -i plain.iso -o out/chd/raw-$c.chd
+          done
+          truncate -s 8M hd.raw; mke2fs -q -F -t ext2 -d src hd.raw
+          try "chd hd" chdman createhd -f -i hd.raw -o out/chd/hd.chd
+          cp hd.raw hd2.raw; printf changed | dd of=hd2.raw bs=1 seek=8000000 conv=notrunc status=none
+          try "chd hd child" chdman createhd -f -i hd2.raw -op out/chd/hd.chd -o out/chd/hd-child.chd
+          # What a real writer makes of the tracks: sectors as they are read.
+          try "chd to bin" chdman extractcd -f -i out/chd/cd-all.chd -o out/cd/from-chd.cue -ob out/cd/from-chd.bin
+          for i in out/chd/*.chd; do case $i in *child*) ;; *) try "verify $i" chdman verify -i "$i";; esac; done
+
+      - name: SquashFS before version 4
+        run: |
+          . ./shared.sh
+          mkdir -p out/squashfs-old old
+          for v in 3.4 2.2-r2; do
+            n=squashfs$v
+            try "get $n" curl -fsSL -o old/$n.tar.gz "https://downloads.sourceforge.net/project/squashfs/squashfs/$n/$n.tar.gz"
+            try "unpack $n" tar -xzf old/$n.tar.gz -C old
+            dir=$(find old/$n* -name mksquashfs.c 2>/dev/null | head -1 | xargs -r dirname)
+            [ -n "$dir" ] || continue
+            # The compiler of today refuses what that of then took.
+            grep -q sysmacros.h "$dir/mksquashfs.c" || sed -i '1i #include <sys/sysmacros.h>' "$dir/mksquashfs.c"
+            try "build $n" make -C "$dir" mksquashfs CC="gcc -std=gnu89 -fcommon -w -D_GNU_SOURCE"
+            mk="$dir/mksquashfs"; [ -x "$mk" ] || continue
+            for e in le be; do try "$n $e" "$mk" src out/squashfs-old/$n-$e.sqsh -noappend -$e; done
+            try "$n stored" "$mk" src out/squashfs-old/$n-stored.sqsh -noappend -noI -noD -noF
+            try "$n 1.x" "$mk" src out/squashfs-old/$n-as-1.sqsh -noappend -1.x
+            try "$n 2.0" "$mk" src out/squashfs-old/$n-as-2.0.sqsh -noappend -2.0
+          done
+
+      - name: Pack
+        if: always()
+        run: |
+          sudo chown -R "$USER" out; ls -lR out >> out/log.txt
+          tar -cSzf linux-discs.tar.gz out
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: linux-discs, path: linux-discs.tar.gz, compression-level: 0, retention-days: 7 }
+
+  # Stages 1, 2, 5, 6, 7 and 8: partition maps, FAT, exFAT, virtual disks, WIM, NTFS, ext and UFS.
+  linux-disks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Tools
+        run: |
+          printf '%s\n' "$SOURCE" > source.py; printf '%s\n' "$SHARED" > shared.sh
+          . ./shared.sh
+          python3 source.py src; sums src out/expected.txt
+          sudo apt-get update -q
+          for p in dosfstools mtools exfatprogs exfat-fuse ntfs-3g qemu-utils wimtools makefs parted gdisk fdisk \
+                   attr "linux-modules-extra-$(uname -r)"; do
+            try "install $p" sudo apt-get install -yq --no-install-recommends "$p"
+          done
+          sudo modprobe nbd >>out/log.txt 2>&1 || true
+
+      - name: FAT and exFAT
+        run: |
+          . ./shared.sh
+          mkdir -p out/fat out/exfat
+          fat() { # name size options...
+            local i=out/fat/$1.img size=$2; shift 2
+            truncate -s "$size" "$i" && mkfs.fat -n SAMPLES "$@" "$i" && MTOOLS_SKIP_CHECK=1 mcopy -s -i "$i" src/* ::/
+          }
+          try "fat12 floppy" fat fat12-1440 1440K
+          try "fat12 4 MiB" fat fat12 4M -F 12
+          try "fat16" fat fat16 32M -F 16
+          try "fat16 large clusters" fat fat16-s64 128M -F 16 -s 64
+          try "fat32" fat fat32 64M -F 32 -s 1
+          try "fat32 one table" fat fat32-one-table 64M -F 32 -s 1 -f 1
+          try "fat32 sectors of 4096" fat fat32-4096 512M -F 32 -s 1 -S 4096
+          # A file in pieces: another is deleted before it and leaves holes.
+          cp out/fat/fat16.img out/fat/fat16-pieces.img
+          for n in $(seq 1 40); do dd if=/dev/urandom of=part bs=3000 count=1 status=none; mcopy -i out/fat/fat16-pieces.img part ::/p$n; done
+          for n in $(seq 1 2 40); do mdel -i out/fat/fat16-pieces.img ::/p$n; done
+          try "fat pieces" mcopy -i out/fat/fat16-pieces.img src/folder/text.txt ::/pieces.txt
+          for c in 512 4K 128K; do
+            i=out/exfat/exfat-$c.img; truncate -s 32M $i
+            try "mkfs.exfat $c" mkfs.exfat -c $c -L SAMPLES $i
+            { sudo mount -t exfat -o loop $i mnt || sudo mount.exfat-fuse -o loop $i mnt; } >>out/log.txt 2>&1 \
+              && { try "fill $i" sudo cp -r src/. mnt/; sync; sudo umount mnt; } || note "FAIL mount $i"
+          done
+
+      - name: ext2, ext3, ext4 and UFS
+        run: |
+          . ./shared.sh
+          mkdir -p out/ext out/ufs
+          cp -a src unix; ln -s folder/text.txt unix/link; ln unix/folder/text.txt unix/hard
+          ln -s "$(printf 'x%.0s' $(seq 1 200))" unix/long-link
+          truncate -s 5M unix/sparse; printf end >> unix/sparse
+          mkdir unix/many; for n in $(seq 1 600); do echo $n > "unix/many/a file with a long name, number $n"; done
+          setfattr -n user.note -v "an attribute" unix/hard || true
+          ext() { local n=$1; shift; truncate -s 24M out/ext/$n.img; mke2fs -q -F -L SAMPLES -d unix "$@" out/ext/$n.img; }
+          for b in 1024 2048 4096; do for t in ext2 ext3 ext4; do try "$t $b" ext $t-$b -t $t -b $b; done; done
+          try "ext2 old" ext ext2-revision0 -t ext2 -r 0
+          try "ext4 inline" ext ext4-inline -t ext4 -O inline_data -I 256
+          try "ext4 bigalloc" ext ext4-bigalloc -t ext4 -O bigalloc -C 16384
+          try "ext4 no 64bit, no csum" ext ext4-plain -t ext4 -O ^64bit,^metadata_csum,^flex_bg
+          try "ext4 64bit meta_bg" ext ext4-meta-bg -t ext4 -O 64bit,meta_bg,^resize_inode
+          try "ext4 casefold" ext ext4-casefold -t ext4 -O casefold
+          try "ext4 large attribute" ext ext4-ea-inode -t ext4 -O ea_inode
+          for v in 1 2; do for e in le be; do
+            try "ufs$v $e" makefs -t ffs -B $e -s 16m -o version=$v out/ufs/makefs-ufs$v-$e.img unix
+          done; done
+          sums unix out/expected-unix.txt
+
+      - name: Partition maps
+        run: |
+          . ./shared.sh
+          mkdir -p out/maps
+          truncate -s 4M part.ext2; mke2fs -q -F -t ext2 -d src part.ext2
+          truncate -s 4M part.fat; mkfs.fat -F 12 part.fat >/dev/null; mcopy -s -i part.fat src/* ::/
+          put() { dd if="$1" of="$2" bs=512 seek="$3" conv=notrunc status=none; }
+          i=out/maps/mbr-extended.img; truncate -s 32M $i
+          printf 'label: dos\nstart=2048,size=8192,type=83\nstart=10240,type=5\nstart=12288,size=8192,type=1\nstart=22528,size=8192,type=83\n' > layout
+          try "mbr extended" bash -c "sfdisk -q $i < layout"
+          put part.ext2 $i 2048; put part.fat $i 12288; put part.ext2 $i 22528
+          for t in gpt bsd mac sun amiga; do
+            i=out/maps/parted-$t.img; truncate -s 32M $i
+            try "parted $t" parted -s $i mklabel $t mkpart $( [ $t = gpt ] && echo one ) $( [ $t = mac ] && echo one ) ext2 2048s 10239s
+            at=$(parted -sm $i unit s print | awk -F: '$5 ~ /ext2/ || $2 == "2048s" {print $2; exit}' | tr -d s)
+            put part.ext2 $i "${at:-2048}"
+          done
+          # The first copy of the map damaged: the one at the end is right.
+          cp out/maps/parted-gpt.img out/maps/gpt-damaged.img
+          printf XXXX | dd of=out/maps/gpt-damaged.img bs=1 seek=1040 conv=notrunc status=none
+          i=out/maps/gpt-hybrid.img; cp out/maps/parted-gpt.img $i; try "hybrid mbr" sgdisk -h 1 $i
+          i=out/maps/gpt-4096.img; truncate -s 32M $i
+          loop=$(sudo losetup -b 4096 -f --show $i) && {
+            printf 'label: gpt\nstart=512,size=1024\n' > layout
+            try "gpt 4096" sudo bash -c "sfdisk -q $loop < layout"; sudo losetup -d "$loop"; put part.ext2 $i 4096; }
+
+      - name: Virtual disks
+        run: |
+          . ./shared.sh
+          mkdir -p out/virtual
+          cp out/maps/mbr-extended.img disk.raw
+          q() { local n=$1 f=$2 o=$3; shift 3; qemu-img convert -f raw -O "$f" ${o:+-o "$o"} "$@" disk.raw "out/virtual/$n"; }
+          for s in fixed dynamic; do
+            try "vhd $s" q $s.vhd vpc subformat=$s; try "vhdx $s" q $s.vhdx vhdx subformat=$s; done
+          for s in monolithicSparse monolithicFlat twoGbMaxExtentSparse twoGbMaxExtentFlat streamOptimized; do
+            try "vmdk $s" q $s.vmdk vmdk subformat=$s; done
+          try "vdi dynamic" q dynamic.vdi vdi ""; try "vdi static" q static.vdi vdi static=on
+          try "qcow 1" q v1.qcow qcow ""; try "qed" q disk.qed qed ""; try "parallels" q disk.hdd parallels ""
+          try "qcow2 0.10" q v2.qcow2 qcow2 compat=0.10
+          try "qcow2 1.1" q v3.qcow2 qcow2 compat=1.1
+          for c in 512 4096 2M; do try "qcow2 cluster $c" q cluster-$c.qcow2 qcow2 cluster_size=$c; done
+          for c in zlib zstd; do try "qcow2 $c" q packed-$c.qcow2 qcow2 compression_type=$c -c; done
+          try "qcow2 subclusters" q subclusters.qcow2 qcow2 extended_l2=on,cluster_size=128k
+          try "qcow2 data file" q data-file.qcow2 qcow2 data_file=out/virtual/data-file.raw,data_file_raw=on
+          # The password is `senha`. The old kind of encryption has not been written for years: told if so.
+          sec=(--object secret,id=k,data=senha)
+          try "qcow2 luks" qemu-img convert "${sec[@]}" -f raw -O qcow2 -o encrypt.format=luks,encrypt.key-secret=k disk.raw out/virtual/luks.qcow2
+          try "qcow2 aes" qemu-img convert "${sec[@]}" -f raw -O qcow2 -o encrypt.format=aes,encrypt.key-secret=k disk.raw out/virtual/aes.qcow2
+          # A parent, and what changed after it.
+          child() { # parent child format options
+            (cd out/virtual && qemu-img create -q -f "$3" -b "$1" -F "$3" "$2" && qemu-io -f "$3" -c "write -P 0x41 20M 64k" "$2"); }
+          try "qcow2 child" child v3.qcow2 child.qcow2 qcow2
+          try "vmdk child" child monolithicSparse.vmdk child.vmdk vmdk
+          try "qcow2 snapshot" bash -c 'cp out/virtual/v3.qcow2 out/virtual/snapshot.qcow2 && qemu-img snapshot -c first out/virtual/snapshot.qcow2 && qemu-io -f qcow2 -c "write -P 0x42 20M 64k" out/virtual/snapshot.qcow2'
+          # Over 2 GiB, for what is split there. Nearly all of it is a hole.
+          cp disk.raw big.raw; truncate -s 4500M big.raw; printf 'at the end' | dd of=big.raw bs=1 seek=4700000000 conv=notrunc status=none
+          try "vmdk split" qemu-img convert -f raw -O vmdk -o subformat=twoGbMaxExtentSparse big.raw out/virtual/split.vmdk
+          "${SUM[@]}" disk.raw > out/virtual/expected-disk.txt
+          for i in out/virtual/*; do case $i in *.txt|*.raw|*-s0*|*-f0*|*-flat*|*luks*|*aes*) ;; *) try "info $i" qemu-img info "$i";; esac; done
+
+      - name: WIM
+        run: |
+          . ./shared.sh
+          mkdir -p out/wim
+          for c in none xpress lzx lzms; do try "wim $c" wimlib-imagex capture unix out/wim/$c.wim Samples --unix-data --compress=$c --check; done
+          for c in xpress lzx lzms; do try "solid $c" wimlib-imagex capture unix out/wim/solid-$c.esd Samples --solid --solid-compress=$c; done
+          try "xpress 64k" wimlib-imagex capture unix out/wim/xpress-64k.wim Samples --compress=xpress --chunk-size=64K
+          try "lzx 2M" wimlib-imagex capture unix out/wim/lzx-2m.wim Samples --compress=lzx --chunk-size=2M
+          try "pipable" wimlib-imagex capture unix out/wim/pipable.wim Samples --pipable
+          try "two images" bash -c 'cp out/wim/lzx.wim out/wim/two-images.wim && wimlib-imagex append src out/wim/two-images.wim Second'
+          try "split" wimlib-imagex split out/wim/none.wim out/wim/split.swm 0.3
+
+      - name: NTFS as Linux writes it
+        run: |
+          . ./shared.sh
+          mkdir -p out/ntfs
+          for c in 512 4096 65536; do
+            i=out/ntfs/ntfs3g-$c.img; truncate -s 32M $i
+            try "mkntfs $c" mkntfs -q -F -c $c -L SAMPLES $i
+            if sudo ntfs-3g -o compression,streams_interface=windows $i mnt 2>>out/log.txt; then
+              sudo mkdir mnt/packed; [ $c != 65536 ] && try "compressed folder" sudo setfattr -h -v 0x00080000 -n system.ntfs_attrib_be mnt/packed
+              try "fill $i" sudo cp -r src/. mnt/; sudo cp src/folder/* mnt/packed/
+              echo "a stream" | sudo tee "mnt/folder/text.txt:named" >/dev/null; sudo umount mnt
+            else note "FAIL mount $i"; fi
+          done
+
+      - name: Pack
+        if: always()
+        run: |
+          sudo chown -R "$USER" out; ls -lR out >> out/log.txt
+          tar -cSzf linux-disks.tar.gz out
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: linux-disks, path: linux-disks.tar.gz, compression-level: 0, retention-days: 7 }
+
+  # Stages 2, 4, 5, 6 and 7, as Windows writes them.
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    defaults: { run: { shell: pwsh } }
+    steps:
+      - name: Tools
+        run: |
+          [IO.File]::WriteAllText("$pwd\source.py", $env:SOURCE)
+          python -X utf8 source.py src
+          New-Item -ItemType Directory -Force out, work | Out-Null
+          @'
+          $PSNativeCommandUseErrorActionPreference = $false
+          function Note($text) { $text | Tee-Object -FilePath "$env:GITHUB_WORKSPACE\out\log.txt" -Append }
+          function Try-It($what, [scriptblock]$do) {
+              $global:LASTEXITCODE = 0
+              try { & $do *>&1 | Out-File "$env:GITHUB_WORKSPACE\out\log.txt" -Append; $ok = $LASTEXITCODE -eq 0 }
+              catch { "$_" | Out-File "$env:GITHUB_WORKSPACE\out\log.txt" -Append; $ok = $false }
+              Note ("{0} {1}" -f $(if ($ok) { 'OK  ' } else { 'FAIL' }), $what)
+          }
+          function Invoke-Diskpart($lines) {
+              $lines | Set-Content "$env:GITHUB_WORKSPACE\work\dp.txt" -Encoding ascii
+              diskpart /s "$env:GITHUB_WORKSPACE\work\dp.txt"
+              if ($LASTEXITCODE) { throw "diskpart: $LASTEXITCODE" }
+          }
+          # Makes a disk with one volume at S:, runs what fills it, and lets it go.
+          function New-Disk($file, $create, $style, $format, [scriptblock]$fill) {
+              $path = "$env:GITHUB_WORKSPACE\out\$file"
+              Invoke-Diskpart @("create vdisk file=`"$path`" $create", "select vdisk file=`"$path`"", 'attach vdisk',
+                  "convert $style", 'create partition primary', 'assign letter=S')
+              try {
+                  if ($format) { cmd /c "echo Y| format S: $format /V:SAMPLES /Q /X"; if ($LASTEXITCODE) { throw 'format' } }
+                  & $fill
+              } finally { Invoke-Diskpart @("select vdisk file=`"$path`"", 'detach vdisk') }
+          }
+          function Copy-Source { Copy-Item "$env:GITHUB_WORKSPACE\src\*" S:\ -Recurse -Force }
+          '@ | Set-Content shared.ps1 -Encoding utf8
+          Get-ChildItem src -Recurse -File | Get-FileHash | ForEach-Object { "$($_.Hash)  $($_.Path)" } | Set-Content out\expected.txt -Encoding utf8
+
+      - name: FAT, exFAT, UDF and NTFS, in virtual disks
+        run: |
+          . .\shared.ps1
+          foreach ($f in 'FAT', 'FAT32', 'exFAT') {
+              Try-It "$f" { New-Disk "windows-$f.vhd" 'maximum=80 type=expandable' 'mbr' "/FS:$f" { Copy-Source } } }
+          foreach ($r in '1.02', '1.50', '2.00', '2.01', '2.50') {
+              Try-It "UDF $r" { New-Disk "windows-udf-$r.vhd" 'maximum=40 type=expandable' 'mbr' "/FS:UDF /R:$r" { Copy-Source } } }
+          Try-It 'UDF 2.50 with metadata twice' { New-Disk 'windows-udf-2.50-twice.vhd' 'maximum=40 type=expandable' 'mbr' '/FS:UDF /R:2.50 /D' { Copy-Source } }
+          Try-It 'ReFS' { New-Disk 'not-read-refs.vhdx' 'maximum=3000 type=expandable' 'gpt' '/FS:ReFS' { Copy-Source } }
+
+          $fill = {
+              Copy-Source
+              $src = "$env:GITHUB_WORKSPACE\src"
+              New-Item -ItemType Directory S:\lznt1 | Out-Null
+              compact /c S:\lznt1; Copy-Item $src\folder\* S:\lznt1
+              foreach ($a in 'xpress4k', 'xpress8k', 'xpress16k', 'lzx') {
+                  New-Item -ItemType Directory "S:\$a" | Out-Null; Copy-Item $src\folder\*, $src\zeros.bin "S:\$a"
+                  compact /c /f "/exe:$a" "S:\$a\*" }
+              Set-Content S:\streams.txt 'main'; Set-Content S:\streams.txt -Stream named -Value 'a stream'
+              cmd /c mklink /H S:\hard.txt S:\folder\text.txt; cmd /c mklink /J S:\junction S:\folder; cmd /c mklink S:\link folder\text.txt
+              [IO.File]::WriteAllBytes('S:\sparse.bin', [byte[]]::new(0)); fsutil sparse setflag S:\sparse.bin
+              fsutil file seteof S:\sparse.bin 3000000; fsutil file setzerodata offset=0 length=2000000 S:\sparse.bin
+              # A file whose list of pieces no longer fits in its record.
+              1..400 | ForEach-Object { [IO.File]::AppendAllText('S:\pieces.txt', 'a' * 5000); [IO.File]::WriteAllText("S:\hole$_", 'b' * 5000) }
+              1..400 | ForEach-Object { Remove-Item "S:\hole$_" }
+              $global:LASTEXITCODE = 0
+          }
+          Try-It 'NTFS' { New-Disk 'windows-ntfs.vhdx' 'maximum=100 type=expandable' 'gpt' '/FS:NTFS' $fill }
+          Try-It 'NTFS 64K' { New-Disk 'windows-ntfs-64k.vhdx' 'maximum=100 type=expandable' 'mbr' '/FS:NTFS /A:64K' { Copy-Source } }
+          Try-It 'NTFS records of 4096' { New-Disk 'windows-ntfs-large-records.vhdx' 'maximum=100 type=expandable' 'gpt' '/FS:NTFS /L' { Copy-Source } }
+          Try-It 'EFS' { New-Disk 'not-read-efs.vhd' 'maximum=40 type=expandable' 'mbr' '/FS:NTFS' { Set-Content S:\secret.txt secret; cipher /e S:\secret.txt } }
+
+      - name: Fixed disks, and disks with a parent
+        run: |
+          . .\shared.ps1
+          foreach ($e in 'vhd', 'vhdx') {
+              Try-It "$e fixed" { New-Disk "fixed.$e" 'maximum=20 type=fixed' 'mbr' '/FS:NTFS' { Copy-Source } }
+              Try-It "$e parent" { New-Disk "parent.$e" 'maximum=40 type=expandable' 'mbr' '/FS:NTFS' { Copy-Source } }
+              foreach ($pair in @('parent', 'child'), @('child', 'grandchild')) {
+                  Try-It "$e $($pair[1])" {
+                      $path = "$pwd\out\$($pair[1]).$e"
+                      Invoke-Diskpart @("create vdisk file=`"$path`" parent=`"$pwd\out\$($pair[0]).$e`"", "select vdisk file=`"$path`"", 'attach vdisk')
+                      try {
+                          $part = Get-DiskImage $path | Get-Disk | Get-Partition | Where-Object Type -ne Reserved | Select-Object -Last 1
+                          if (-not $part.DriveLetter) { $part | Add-PartitionAccessPath -AssignDriveLetter; $part = $part | Get-Partition }
+                          Set-Content "$($part.DriveLetter):\only in the $($pair[1]).txt" $pair[1]
+                      } finally { Invoke-Diskpart @("select vdisk file=`"$path`"", 'detach vdisk') } } } }
+
+      - name: WIM and ESD
+        run: |
+          . .\shared.ps1
+          foreach ($c in 'none', 'fast', 'max') {
+              Try-It "DISM $c" { dism /English /Capture-Image "/ImageFile:$pwd\out\dism-$c.wim" "/CaptureDir:$pwd\src" /Name:Samples "/Compress:$c" /CheckIntegrity } }
+          Try-It 'DISM esd' { dism /English /Export-Image "/SourceImageFile:$pwd\out\dism-max.wim" /SourceIndex:1 "/DestinationImageFile:$pwd\out\dism-recovery.esd" /Compress:recovery }
+          Try-It 'DISM append' { Copy-Item out\dism-max.wim out\dism-two.wim; dism /English /Append-Image "/ImageFile:$pwd\out\dism-two.wim" "/CaptureDir:$pwd\src\folder" /Name:Second }
+          # In parts of 1 MB at the least: with something that does not compress to fill them.
+          Try-It 'DISM split' {
+              Copy-Item src big -Recurse; 1..6 | ForEach-Object { $b = [byte[]]::new(700000); [Random]::new($_).NextBytes($b); [IO.File]::WriteAllBytes("$pwd\big\fill$_.bin", $b) }
+              dism /English /Capture-Image "/ImageFile:$pwd\work\big.wim" "/CaptureDir:$pwd\big" /Name:Big
+              dism /English /Split-Image "/ImageFile:$pwd\work\big.wim" "/SWMFile:$pwd\out\dism-split.swm" /FileSize:1 }
+
+      # The servers of GitHub may not have BitLocker, nor be able to add it without starting again.
+      # If this one fails, the same lines work in an administrator's PowerShell of Windows Pro.
+      - name: BitLocker
+        run: |
+          . .\shared.ps1
+          Try-It 'install BitLocker' { Install-WindowsFeature BitLocker -IncludeAllSubFeature -IncludeManagementTools }
+          foreach ($m in 'Aes128', 'Aes256', 'XtsAes128', 'XtsAes256') {
+              Try-It "BitLocker $m" {
+                  New-Disk "bitlocker-$m.vhdx" 'maximum=100 type=expandable' 'gpt' '/FS:NTFS' {
+                      Copy-Source
+                      $p = ConvertTo-SecureString 'senha-senha' -AsPlainText -Force
+                      Enable-BitLocker S: -EncryptionMethod $m -PasswordProtector -Password $p -UsedSpaceOnly -ErrorAction Stop
+                      Add-BitLockerKeyProtector S: -RecoveryPasswordProtector -ErrorAction Stop | Out-Null
+                      while ((Get-BitLockerVolume S:).EncryptionPercentage -lt 100) { Start-Sleep 2 }
+                      $r = (Get-BitLockerVolume S:).KeyProtector.RecoveryPassword | Where-Object { $_ }
+                      Add-Content "$env:GITHUB_WORKSPACE\out\bitlocker-passwords.txt" "bitlocker-$m.vhdx password senha-senha recovery $r"
+                      Lock-BitLocker S: -ForceDismount } } }
+
+      - name: Pack
+        if: always()
+        run: |
+          Get-ChildItem out -Recurse | Out-File out\log.txt -Append
+          tar -czf windows.tar.gz out
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: windows, path: windows.tar.gz, compression-level: 0, retention-days: 7 }
+
+  # Stages 1, 3 and 4 as a Mac writes them: discs of several systems, .cdr, .toast and every UDF.
+  macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        # Intel only: the ones of ARM failed before.
+        os: [macos-15-intel, macos-26-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - name: Make the images
+        run: |
+          printf '%s\n' "$SOURCE" > source.py; printf '%s\n' "$SHARED" > shared.sh
+          . ./shared.sh
+          export LC_ALL=en_US.UTF-8
+          sw_vers | tee out/log.txt
+          python3 source.py src; sums src out/expected.txt
+          h() { local n=$1; shift; hdiutil makehybrid "$@" -o "out/$n.iso" src; }
+          try "iso joliet" h iso-joliet -iso -joliet
+          try "iso udf" h iso-udf -iso -udf
+          try "hfs iso joliet" h hfs-iso-joliet -hfs -iso -joliet
+          try "all of them" h hfs-iso-joliet-udf -hfs -iso -joliet -udf
+          try "udf" h udf -udf
+          # Names and files that only one of the systems shows.
+          try "hidden in one" h hidden -hfs -iso -joliet -hide-iso '*/zeros.bin' -hide-hfs '*/noise.bin'
+          # The image Toast writes has the same bytes, under another name.
+          [ -e out/hfs-iso-joliet.iso ] && cp out/hfs-iso-joliet.iso out/hybrid.toast
+          try "cdr with partitions" bash -c 'hdiutil create -quiet -srcfolder src -fs HFS+ -layout SPUD -format UDTO -volname SAMPLES out/partitions'
+          for r in 1.02 1.50 2.00 2.01 2.50 2.60; do
+            hdiutil create -quiet -size 24m -layout NONE -type UDIF "udf$r.dmg" || continue
+            dev=$(hdiutil attach -nomount "udf$r.dmg" | awk 'NR == 1 {print $1}')
+            try "newfs_udf $r" sudo newfs_udf -r "$r" -v SAMPLES "$dev"
+            if sudo mount -t udf "$dev" mnt >>out/log.txt 2>&1; then
+              try "fill udf $r" sudo cp -R src/ mnt/; sync; sudo umount mnt
+            else note "FAIL mount udf $r"; fi
+            hdiutil detach "$dev" || { sleep 5; hdiutil detach "$dev" -force; }
+            try "udf $r image" hdiutil convert "udf$r.dmg" -format UDTO -o "out/newfs-udf-$r"
+          done
+          ls -l out >> out/log.txt
+          tar -czf macos.tar.gz out
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: "${{ matrix.os }}", path: macos.tar.gz, compression-level: 0, retention-days: 7 }
+
+  # Stages 1 and 8: UFS and BSD's own map, by FreeBSD. The machine inside is started by an action
+  # that is not GitHub's; it is given nothing and may do nothing (`permissions: {}`).
+  freebsd:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Source
+        run: |
+          printf '%s\n' "$SOURCE" > source.py
+          python3 source.py src; mkdir -p out
+          (cd src && find . -type f -print0 | sort -z | xargs -0 sha256sum) > out/expected.txt
+      - uses: vmactions/freebsd-vm@v1
+        with:
+          usesh: true
+          run: |
+            set +e
+            note() { echo "$*" | tee -a out/log.txt; }
+            try() { what="$1"; shift; if "$@" >>out/log.txt 2>&1; then note "OK   $what"; else note "FAIL $what"; fi; }
+            mkdir -p /mnt/s
+            fill() { # image device
+              mount "$2" /mnt/s && cp -R src/ /mnt/s/ && ln -s folder/text.txt /mnt/s/link && truncate -s 5M /mnt/s/sparse
+              r=$?; umount /mnt/s; return $r; }
+            for o in "1 -O1" "2 -O2" "2-journal -O2 -j" "2-64k -O2 -b65536 -f8192" "2-4k -O2 -b4096 -f512"; do
+              set -- $o; n=$1; shift
+              truncate -s 48m "out/ufs$n.img"; md=$(mdconfig -a -t vnode -f "out/ufs$n.img")
+              try "newfs $n" newfs "$@" -L SAMPLES "/dev/$md"; try "fill $n" fill x "/dev/$md"; mdconfig -d -u "$md"
+            done
+            # A label of BSD in a slice of an MBR, one on the bare disk, and a GPT.
+            truncate -s 48m out/bsd-in-mbr.img; md=$(mdconfig -a -t vnode -f out/bsd-in-mbr.img)
+            try "mbr" gpart create -s mbr $md; try "slice" gpart add -t freebsd $md; try "label" gpart create -s bsd ${md}s1
+            try "part a" gpart add -t freebsd-ufs -s 20m ${md}s1; try "part b" gpart add -t freebsd-swap -s 4m ${md}s1; try "part d" gpart add -t freebsd-ufs ${md}s1
+            for p in a d; do try "newfs $p" newfs -O2 /dev/${md}s1$p; try "fill $p" fill x /dev/${md}s1$p; done; mdconfig -d -u $md
+            truncate -s 24m out/bsd-bare.img; md=$(mdconfig -a -t vnode -f out/bsd-bare.img)
+            try "bare label" gpart create -s bsd $md; try "bare part" gpart add -t freebsd-ufs $md
+            try "newfs bare" newfs -O2 /dev/${md}a; try "fill bare" fill x /dev/${md}a; mdconfig -d -u $md
+            try "makefs iso" makefs -t cd9660 -o rockridge out/makefs.iso src
+      - run: tar -cSzf freebsd.tar.gz out
+        if: always()
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: freebsd, path: freebsd.tar.gz, compression-level: 0, retention-days: 7 }
