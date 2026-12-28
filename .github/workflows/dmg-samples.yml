@@ -12,7 +12,7 @@ jobs:
       fail-fast: false
       matrix:
         # Two systems: the older may still write what the newer dropped, and only 26 makes ASIF.
-        os: [macos-15, macos-26]
+        os: [macos-15-intel, macos-26-intel]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
