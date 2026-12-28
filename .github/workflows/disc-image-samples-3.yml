@@ -1,0 +1,240 @@
+# Makes what `disc-image-samples-2.yml` could not: CloneCD and Alcohol 120% by Aaru, and SquashFS 1.
+# Everything in them is made up here. Goes in `.github/workflows/` of a repository.
+# What fails is told in the `log.txt` of the download, and the rest goes on.
+name: disc-image-samples-3
+
+on: workflow_dispatch
+
+permissions: {}
+
+env:
+  DOTNET_CLI_TELEMETRY_OPTOUT: 1
+  # The files of every image, the same as in the first workflow.
+  SOURCE: |
+    import os, random, sys
+    root = sys.argv[1]
+    deep = "one/two/three/four/five/six/seven/eight/nine/ten"
+    for folder in ("", "folder", "Größe", deep):
+        os.makedirs(os.path.join(root, folder), exist_ok=True)
+    def put(name, data):
+        with open(os.path.join(root, name), "wb") as f:
+            f.write(data)
+    put("empty.txt", b"")
+    put("zeros.bin", bytes(200000))
+    put("folder/text.txt", b"".join(b"line %d of the text\n" % n for n in range(1, 20001)))
+    put("folder/noise.bin", random.Random(1).randbytes(100000))
+    put("a name that is longer than what the first level allows.text", b"long\n")
+    put("Größe/Datei mit Ü.txt", b"wide\n")
+    put(deep + "/deep.txt", b"deep\n")
+  # Puts an ISO in the sectors of a CD, whole: mode 1, with their sums. `sectors.py ISO BIN LBA`
+  SECTORS: |
+    import sys
+    F, L = [0] * 256, [0] * 256
+    B = [0] * 256
+    for i in range(256):
+        j = i << 1 ^ (0x11D if i & 128 else 0)
+        F[i], L[i ^ j] = j, i
+        e = i
+        for _ in range(8):
+            e = e >> 1 ^ (0xD8018001 if e & 1 else 0)
+        B[i] = e
+    def edc(data):
+        e = 0
+        for b in data:
+            e = e >> 8 ^ B[(e ^ b) & 255]
+        return e.to_bytes(4, "little")
+    def ecc(data, major, minor, mult, inc):
+        size, out = major * minor, bytearray(2 * major)
+        for m in range(major):
+            at, a, b = (m >> 1) * mult + (m & 1), 0, 0
+            for _ in range(minor):
+                t = data[at]
+                at = (at + inc) % size
+                a, b = F[a ^ t], b ^ t
+            a = L[F[a] ^ b]
+            out[m], out[m + major] = a, a ^ b
+        return out
+    def parity(body):
+        # The four bytes of the header, and all up to where the parity goes.
+        p = ecc(body, 86, 24, 2, 86)
+        return p + ecc(body + p, 52, 43, 86, 88)
+    def sector(lba, data):
+        two = lambda n: n // 10 * 16 + n % 10
+        at = lba + 150
+        out = bytes([0] + [255] * 10 + [0, two(at // 4500), two(at // 75 % 60), two(at % 75), 1]) + data
+        out += edc(out) + bytes(8)
+        return out + parity(out[12:])
+    if __name__ == "__main__":
+        first = int(sys.argv[3])
+        with open(sys.argv[1], "rb") as f, open(sys.argv[2], "wb") as to:
+            for n, data in enumerate(iter(lambda: f.read(2048), b"")):
+                to.write(sector(first + n, data.ljust(2048, b"\0")))
+  # What every script of a Unix begins with.
+  SHARED: |
+    # GitHub stops at the first error; here what fails is told, and the rest goes on.
+    set +e -u
+    export LC_ALL=C.UTF-8
+    mkdir -p out mnt
+    note() { echo "$*" | tee -a out/log.txt; }
+    try() { local what="$1"; shift; if "$@" >>out/log.txt 2>&1; then note "OK   $what"; else note "FAIL $what"; fi; }
+    # A tree that can be opened by all, and the sums of what is in it.
+    sums() { (cd "$1" && find . -type f -print0 | sort -z | xargs -0 "${SUM[@]}") > "$2"; }
+    if command -v sha256sum >/dev/null; then SUM=(sha256sum); else SUM=(shasum -a 256); fi
+
+jobs:
+  more:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/setup-dotnet@v4
+        with: { dotnet-version: 10.0.x }
+      - name: Tools
+        run: |
+          printf '%s\n' "$SOURCE" > source.py; printf '%s\n' "$SECTORS" > sectors.py; printf '%s\n' "$SHARED" > shared.sh
+          . ./shared.sh
+          python3 source.py src; sums src out/expected.txt
+          sudo apt-get update -q
+          for p in genisoimage cmake build-essential zlib1g-dev ffmpeg vcdimager; do
+            try "install $p" sudo apt-get install -yq --no-install-recommends "$p"
+          done
+          mkdir -p tools
+          # Aaru, the free program that writes the images of CloneCD and of Alcohol 120%.
+          try "get aaru" curl -fsSL -o aaru.tar.xz https://github.com/aaru-dps/Aaru/releases/download/v6.0.0/aaru-6.0.0_linux_amd64.tar.xz
+          echo "c5110ed57fccccbbccb9f5365888f2a4097dc2c34b4c60655ef7f693d78b7ac7  aaru.tar.xz" > aaru.sum
+          if sha256sum -c aaru.sum >>out/log.txt 2>&1; then
+            mkdir -p tools/aaru; try "unpack aaru" tar -xJf aaru.tar.xz -C tools/aaru
+          else note "FAIL the sum of aaru"; fi
+          try "get mkpsxiso" git clone -q --depth 1 --recursive https://github.com/Lameguy64/mkpsxiso tools/mkpsxiso
+          try "build mkpsxiso" bash -c 'cmake -S tools/mkpsxiso -B tools/psx -DCMAKE_BUILD_TYPE=Release && cmake --build tools/psx -j4'
+
+      - name: CD images of whole sectors
+        run: |
+          . ./shared.sh
+          mkdir -p cd/in
+          genisoimage -quiet -R -J -o plain.iso src
+          for n in 1 2; do ffmpeg -loglevel error -y -f lavfi -i "sine=frequency=$((n * 440)):duration=5" -ar 44100 -ac 2 "tone$n.wav"; done
+          # Mode 2, and sound.
+          cat > disc.xml <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <iso_project image_name="cd/in/mode2.bin" cue_sheet="cd/in/mode2.cue">
+            <track type="data">
+              <identifiers system="PLAYSTATION" application="PLAYSTATION" volume="SAMPLES"/>
+              <directory_tree>
+                <file name="TEXT.TXT" source="src/folder/text.txt"/>
+                <dir name="FOLDER"><file name="NOISE.BIN" source="src/folder/noise.bin"/></dir>
+                <dummy sectors="300"/>
+              </directory_tree>
+            </track>
+            <track type="audio" source="tone1.wav"/>
+          </iso_project>
+          EOF
+          psx=$(find tools/psx -name mkpsxiso -type f -perm -u+x | head -1)
+          try "mkpsxiso" "${psx:-false}" -y disc.xml
+          sed -i 's#cd/in/##' cd/in/mode2.cue
+          # A Video CD: mode 2 of the second form too.
+          ffmpeg -loglevel error -y -f lavfi -i testsrc=duration=4:size=352x288:rate=25 -f lavfi -i sine=duration=4 -target pal-vcd film.mpg
+          try "vcdimager" vcdimager -t vcd2 -l SAMPLES -c cd/in/vcd.cue -b cd/in/vcd.bin film.mpg
+          sed -i 's#cd/in/##' cd/in/vcd.cue
+          # Mode 1 and sound, in one session and in two: the second adds to the first.
+          python3 - <<'EOF' 2>&1 | tee -a out/log.txt
+          import subprocess, wave, os
+          def msf(n): return f"{n // 4500:02}:{n // 75 % 60:02}:{n % 75:02}"
+          def read(name): return open(name, "rb").read()
+          subprocess.run(["python3", "sectors.py", "plain.iso", "first.bin", "0"], check=True)
+          tones = []
+          for n in (1, 2):
+              data = wave.open(f"tone{n}.wav").readframes(1 << 30)
+              tones.append(data + bytes(-len(data) % 2352))
+          first = read("first.bin")
+          open("cd/in/audio.bin", "wb").write(tones[0] + tones[1])
+          one = len(tones[0]) // 2352
+          open("cd/in/audio.cue", "w").write('FILE "audio.bin" BINARY\n  TRACK 01 AUDIO\n    INDEX 01 00:00:00\n'
+              f"  TRACK 02 AUDIO\n    INDEX 01 {msf(one)}\n")
+          # Two seconds of silence before the sound, kept.
+          at = len(first) // 2352
+          mixed = first + bytes(150 * 2352) + tones[0] + tones[1]
+          tracks = ("  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n"
+              f"  TRACK 02 AUDIO\n    INDEX 00 {msf(at)}\n    INDEX 01 {msf(at + 150)}\n"
+              f"  TRACK 03 AUDIO\n    INDEX 01 {msf(at + 150 + one)}\n")
+          open("cd/in/mixed.bin", "wb").write(mixed)
+          open("cd/in/mixed.cue", "w").write('FILE "mixed.bin" BINARY\n' + tracks)
+          # The volume of the second session starts after the pause the file keeps before it.
+          at = len(mixed) // 2352 + 150
+          os.makedirs("more", exist_ok=True)
+          open("more/second.txt", "w").write("second session\n")
+          subprocess.run(["genisoimage", "-quiet", "-R", "-J", "-C", f"0,{at}", "-M", "plain.iso", "-o", "second.iso", "more"], check=True)
+          subprocess.run(["python3", "sectors.py", "second.iso", "second.bin", str(at)], check=True)
+          # The pause of data is sectors of data too.
+          open("pause.iso", "wb").write(bytes(150 * 2048))
+          subprocess.run(["python3", "sectors.py", "pause.iso", "pause.bin", str(at - 150)], check=True)
+          open("cd/in/sessions.bin", "wb").write(mixed + read("pause.bin") + read("second.bin"))
+          open("cd/in/sessions.cue", "w").write('FILE "sessions.bin" BINARY\nREM SESSION 01\n' + tracks
+              + f"REM SESSION 02\n  TRACK 04 MODE1/2352\n    INDEX 00 {msf(at - 150)}\n    INDEX 01 {msf(at)}\n")
+          print("OK   sectors, second session at", at)
+          EOF
+          ls -l cd/in | tee -a out/log.txt
+
+      - name: CloneCD and Alcohol 120%
+        run: |
+          . ./shared.sh
+          mkdir -p out/cd/in out/cd/ccd-aaru out/cd/mds ~/.config
+          cp cd/in/* out/cd/in/
+          aaru=$(find tools/aaru -type f -iname aaru | head -1); dll=$(find tools/aaru -type f -iname aaru.dll | head -1)
+          find tools/aaru -maxdepth 2 >> out/log.txt
+          # What it would ask the first time: no to all, and nothing is sent.
+          cat > ~/.config/Aaru.json <<'EOF'
+          {"EnableDecryption": false, "GdprCompliance": 1, "SaveReportsGlobally": false, "ShareCrashReports": false,
+           "HasConsentBeenAsked": true, "ShareReports": false, "Stats": null}
+          EOF
+          Aaru() { if [ -n "$aaru" ]; then chmod +x "$aaru"; "$aaru" "$@" </dev/null; else dotnet "$dll" "$@" </dev/null; fi; }
+          Aaru formats >> out/log.txt 2>&1
+          made() { [ -s "$1" ] && [ -s "$2" ]; }
+          for n in mode2 vcd audio mixed sessions; do
+            try "aaru ccd $n" Aaru image convert --force "cd/in/$n.cue" "out/cd/ccd-aaru/$n.ccd"
+            try "there: ccd $n" made "out/cd/ccd-aaru/$n.ccd" "out/cd/ccd-aaru/$n.img"
+            try "aaru mds $n" Aaru image convert --force "cd/in/$n.cue" "out/cd/mds/$n.mds"
+            try "there: mds $n" made "out/cd/mds/$n.mds" "out/cd/mds/$n.mdf"
+          done
+          # As a DVD is told: anything longer than a CD is taken for one. It is mostly a hole.
+          cp plain.iso dvd.iso; truncate -s 800M dvd.iso
+          try "aaru mds dvd" Aaru image convert --force dvd.iso out/cd/mds/dvd.mds
+          fallocate -d out/cd/mds/dvd.mdf 2>/dev/null
+          for i in out/cd/ccd-aaru/*.ccd out/cd/mds/*.mds; do try "info $i" Aaru image info "$i"; done
+
+      - name: SquashFS 1
+        run: |
+          . ./shared.sh
+          mkdir -p out/squashfs-old old
+          cat > old/sums <<'EOF'
+          30fc6945bdba1c1d85fb45d842742800ebf2129651a24df96df083397c0e0532  old/squashfs1.3r3.tar.gz
+          EOF
+          for v in 1.3r3; do
+            n=squashfs$v
+            try "get $n" curl -fsSL -o old/$n.tar.gz "https://downloads.sourceforge.net/project/squashfs/squashfs/$n/$n.tar.gz"
+            grep "$n.tar" old/sums | sha256sum -c >>out/log.txt 2>&1 || { note "FAIL the sum of $n"; continue; }
+            try "unpack $n" tar -xzf old/$n.tar.gz -C old
+            dir=old/$n/squashfs-tools
+            # It gave a value to a cast, which compilers took then.
+            python3 - "$dir/mksquashfs.c" <<'EOF' 2>&1 | tee -a out/log.txt
+          import re, sys
+          text = open(sys.argv[1], encoding="latin-1").read()
+          text, count = re.subn(r"inodep = \(\w+ \*\) inode = (get_inode\([^;]*\));", r"inodep = (void *) (inode = (void *) \1);", text)
+          open(sys.argv[1], "w", encoding="latin-1").write(text)
+          print("OK   casts put right:", count)
+          EOF
+            # The compiler of today refuses what that of then took.
+            try "build $n" make -C "$dir" mksquashfs CC="gcc -std=gnu89 -fcommon -w -D_GNU_SOURCE -include sys/sysmacros.h"
+            mk="$dir/mksquashfs"; [ -x "$mk" ] || continue
+            for e in le be; do try "$n $e" "$mk" src out/squashfs-old/$n-$e.sqsh -noappend -$e; done
+            try "$n stored" "$mk" src out/squashfs-old/$n-stored.sqsh -noappend -noI -noD
+          done
+
+      - name: Pack
+        if: always()
+        run: |
+          sudo chown -R "$USER" out; ls -lsR out >> out/log.txt
+          grep -E '^(OK|FAIL) ' out/log.txt || true
+          tar -cSzf linux-discs-3.tar.gz out
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: linux-discs-3, path: linux-discs-3.tar.gz, compression-level: 0, retention-days: 7 }
