@@ -1,0 +1,136 @@
+# Makes what no other program at hand writes: `.pmd`, by the PPMd of Dmitry Shkarin (public domain)
+# in its variants H, I and J, xar with LZMA, which the one of Apple has not in it, and `.lz4`.
+# Everything in them is made up here.
+# Goes in `.github/workflows/` of a repository. Only the OK lines of `log.txt` count.
+name: format-samples-3
+
+on: workflow_dispatch
+
+permissions: {}
+
+env:
+  # The files that go into the archives. `python3 originals.py FOLDER`
+  SOURCE: |
+    import os, random, sys
+    root = sys.argv[1]
+    rng = random.Random(1)
+    def put(name, data):
+        path = os.path.join(root, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(data)
+    text = b"".join(b"%06d the quick brown fox jumps over the lazy dog\n" % n for n in range(3000))
+    noise = rng.randbytes(90000)
+    put("tree/text.txt", text)
+    put("tree/noise.bin", noise)
+    put("tree/zeros.bin", bytes(300000))
+    put("tree/empty.txt", b"")
+    put("tree/odd.txt", b"odd")
+    put("tree/folder/deep/bottom.txt", b"at the bottom\n" * 50)
+    put("tree/" + "long-name-" + "abcdefghij" * 8 + ".txt", b"long\n")
+    put("big.bin", (text + noise) * 4)
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Samples
+        shell: bash
+        run: |
+          set +e -u
+          export LC_ALL=C.UTF-8 DEBIAN_FRONTEND=noninteractive
+          root=$PWD; out=$root/out; src=$root/src; tree=$src/tree; mkdir -p $out work tools
+          note() { echo "$*" | tee -a $out/log.txt; }
+          try() { local what="$1"; shift; if "$@" >>$out/log.txt 2>&1; then note "OK   $what"; else note "FAIL $what"; fi; }
+          sudo apt-get update >/dev/null
+          for p in g++-multilib libarchive-tools lz4 autoconf automake libxml2-dev libssl-dev libbz2-dev liblzma-dev zlib1g-dev; do
+            sudo apt-get install -y --no-install-recommends $p >work/apt.txt 2>&1 || { note "FAIL package $p"; tail -3 work/apt.txt >> $out/log.txt; }
+          done
+          printf '%s\n' "$SOURCE" > originals.py; python3 originals.py $src
+          (cd $src && find . -type f -print0 | sort -z | xargs -0 sha256sum) > $out/sums.txt
+
+          # ---- PPMd: as its author has it (or the Internet Archive), and as Debian has it.
+          # The code is of 2001, for 32 bits: it is told which system this is, and nothing else changes.
+          got() { curl -fsSL --retry 2 --retry-delay 20 --max-time 120 -o "$1" "$2"; }
+          # The page of the author, https://www.compression.ru/ds/, may refuse what is no browser.
+          rar() { local to=$1 url; shift; for url in "$@"; do got $to "$url" && [ "$(head -c 4 $to)" = 'Rar!' ] && { echo "from $url"; return 0; }; rm -f $to; sleep 5; done; return 1; }
+          deb=http://archive.debian.org/debian/pool/main/p/ppmd
+          ds=https://www.compression.ru/ds
+          old=https://web.archive.org/web
+          try "ppmd H: source" rar work/h.rar $ds/ppmdh.rar "${old}/20030928032609id_/http://compression.ru:80/ds/ppmdh.rar"
+          try "ppmd I: source" rar work/i.rar $ds/ppmdi2.rar "${old}/20040119183349id_/http://compression.ru:80/ds/ppmdi1.rar"
+          try "ppmd J of its author: source" rar work/j-author.rar $ds/ppmdj1.rar
+          try "ppmd I of Debian: source" got work/i-debian.tgz $deb/ppmd_9.1.orig.tar.gz
+          try "ppmd I of Debian: changes" got work/i-debian.changes.tgz $deb/ppmd_9.1-16.debian.tar.gz
+          try "ppmd J: source" got work/j.tgz $deb/ppmd_10.1.orig.tar.gz
+          try "ppmd J: changes" got work/j.changes.tgz $deb/ppmd_10.1-5.debian.tar.gz
+          for v in h i i-debian j j-author; do
+            t=$root/tools/$v; mkdir -p $t
+            [ -s work/$v.rar ] && try "ppmd $v: taken out" bsdtar -xf work/$v.rar -C $t
+            [ -s work/$v.tgz ] && try "ppmd $v: taken out" tar -xzf work/$v.tgz -C $t
+            c=$(find $t -iname 'model.cpp' | head -1); [ -n "$c" ] || { note "FAIL ppmd $v: no source"; continue; }
+            c=$(dirname "$c")
+            if [ -s work/$v.changes.tgz ]; then
+              tar -xzf work/$v.changes.tgz -C $c
+              while read -r one; do [ -n "$one" ] && (cd $c && patch -p1 -f < debian/patches/$one) >>$out/log.txt 2>&1; done < $c/debian/patches/series
+            fi
+            (cd $c && ls -la) >> $out/log.txt
+            # The names in the code may be written with other capitals than those of the files.
+            (cd $c; for n in PPMd.h PPMdType.h SubAlloc.hpp Coder.hpp Model.cpp PPMd.cpp; do [ -e $n ] || { f=$(ls | grep -ix "$n" | head -1); [ -n "$f" ] && ln -s "$f" $n; }; done)
+            (cd $c; rm -f *.o; sed -i -E 's,^[ /]*#define +(_(WIN32|DOS32|UNKNOWN)_ENVIRONMENT_),//#define \1,; s,^[ /]*#define +_POSIX_ENVIRONMENT_,#define _POSIX_ENVIRONMENT_,' "$(readlink -f PPMdType.h)")
+            try "ppmd $v: built" sh -c "cd $c && g++ -m32 -std=gnu++98 -O1 -fpermissive -w -fno-strict-aliasing -fno-exceptions -fno-rtti -include stdlib.h -include string.h -include unistd.h -o $t/ppmd-$v PPMd.cpp Model.cpp"
+          done
+          # Files longer than the memory make it start again, or cut what it knows.
+          pack() { # PROGRAM NAME FILE OPTIONS
+            local p=$root/tools/$1/ppmd-$1 w=$root/work/pack f=$(basename $3); [ -x $p ] || return; rm -rf $w; mkdir -p $w $out/pmd; cp $3 $w/$f; rm -rf $w/back; mkdir $w/back
+            local options="${*:4}"
+            if (cd $w && $p e $options $f </dev/null) >>$out/log.txt 2>&1 && [ -s $w/${f%.*}.pmd ]; then
+              cp $w/${f%.*}.pmd $out/pmd/$2.pmd; mv $w/${f%.*}.pmd $w/back/
+              (cd $w/back && $p d ${f%.*}.pmd </dev/null) >>$out/log.txt 2>&1
+              cmp -s $w/back/$f $3 && note "OK   pmd $2: $options" || note "FAIL pmd $2: what it gives back is another"
+            else note "FAIL pmd $2: $options"; fi
+          }
+          for v in h i i-debian j j-author; do
+            pack $v $v-text $tree/text.txt
+            pack $v $v-noise $tree/noise.bin -o16 -m16
+            pack $v $v-low $tree/text.txt -o2 -m1
+            pack $v $v-zeros $tree/zeros.bin -o8 -m2
+            pack $v $v-full $src/big.bin -o16 -m1
+          done
+          for v in i i-debian j; do for r in 0 1 2; do pack $v $v-full-r$r $src/big.bin -o16 -m1 -r$r; done; done
+
+          # ---- XAR with LZMA: the one of Debian, and the free one with the library beside it.
+          mkdir -p $out/xar work/x; cp -a $tree work/x/tree; ln work/x/tree/text.txt work/x/tree/again.txt; ln -s text.txt work/x/tree/way
+          try "xar: source" git clone -q --depth 1 https://github.com/mackyle/xar tools/xar
+          (cd tools/xar && git rev-parse HEAD) >> $out/log.txt
+          # OpenSSL has no longer the name it looks for.
+          (cd tools/xar/xar && sed -i 's/OpenSSL_add_all_ciphers/OPENSSL_init_crypto/' configure.ac && ./autogen.sh --noconfigure && CFLAGS="-O1 -w -fpermissive" ./configure --disable-shared && make) > work/xar.txt 2>&1
+          x=$(find tools/xar/xar/src -name xar -type f -perm -u+x | head -1)
+          if [ -n "$x" ]; then note "OK   xar: built"; x=$(readlink -f $x)
+            for c in lzma xz bzip2; do (cd work/x && try "xar $c" $x -cf $out/xar/free-$c.xar --compression=$c tree); done
+          else note "FAIL xar: built"; tail -40 work/xar.txt >> $out/log.txt; fi
+          docker run --rm -v $root/work/x:/in:ro -v $out/xar:/out debian:trixie sh -c 'apt-get update -qq && apt-get install -y -qq xar >/dev/null 2>&1; xar --version; cd /in; for c in lzma xz; do xar -cf /out/debian-$c.xar --compression=$c tree && echo "made $c"; done' >>$out/log.txt 2>&1
+          sudo chown -R "$(id -u)" $out
+          for f in $out/xar/*.xar; do
+            [ -s $f ] || { note "FAIL $(basename $f): it is empty"; rm -f $f; continue; }
+            [ -n "$x" ] && { rm -rf work/xback; mkdir work/xback; $x -xf $f -C work/xback >>$out/log.txt 2>&1; diff -r --no-dereference work/x/tree work/xback/tree >>$out/log.txt 2>&1 && note "OK   $(basename $f): it gives back the same" || note "FAIL $(basename $f): it does not give back the same"; }
+            python3 -c "import sys,zlib,struct; d=open(sys.argv[1],'rb').read(); n,=struct.unpack('>H',d[4:6]); c,=struct.unpack('>Q',d[8:16]); print(sys.argv[1], sorted(set(l.strip() for l in zlib.decompress(d[n:n+c]).decode().splitlines() if '<encoding' in l)))" $f >> $out/log.txt 2>&1
+          done
+
+          # ---- LZ4: its frames, and those from before, which Linux and Android have
+          mkdir -p $out/lz4; lz4 --version >> $out/log.txt
+          one() { local n=$1 f=$2; shift 2; try "lz4 $n" lz4 -q -f "$@" $f $out/lz4/$n.lz4; lz4 -dc $out/lz4/$n.lz4 | cmp -s - $f || note "FAIL lz4 $n: what it gives back is another"; }
+          one text $tree/text.txt; one noise $tree/noise.bin; one empty $tree/empty.txt; one zeros $tree/zeros.bin -9
+          one linked $src/big.bin -BD -B4; one blocks $src/big.bin -B4 -BI; one sums $src/big.bin -BX -B5; one size $src/big.bin --content-size -B6; one no-sum $src/big.bin --no-frame-crc -B7
+          one before $src/big.bin -l; one before-text $tree/text.txt -l -9
+          head -c 20000000 /dev/zero | tr '\0' 'a' > work/long; cat $src/big.bin >> work/long; sha256sum < work/long | sed 's,-,lz4/before-long,' >> $out/sums.txt; one before-long work/long -l
+          cat $out/lz4/text.lz4 $out/lz4/before-text.lz4 > $out/lz4/two.lz4
+          { printf '\x50\x2a\x4d\x18\x04\x00\x00\x00skip'; cat $out/lz4/text.lz4; } > $out/lz4/skipped.lz4
+          lz4 -q -f -D $tree/noise.bin $tree/text.txt $out/lz4/dictionary.lz4
+          tar -C $src -cf - tree | lz4 -q > $out/lz4/tree.tar.lz4
+
+          tar -czf linux-formats-3.tar.gz -C $root out
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: linux-formats-3, path: linux-formats-3.tar.gz, compression-level: 0, retention-days: 7 }
