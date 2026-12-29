@@ -365,7 +365,7 @@ jobs:
           } else { Add-Result $false '7-Zip ZS: not fetched' }
 
           Copy-Item -Recurse $src "$out\originals"
-          tar -C $out -czf windows-archives.tar.gz .
+          # The folder goes up as it is: a tar made here once arrived cut short, with no error in the log.
       - uses: actions/upload-artifact@v4
         if: always()
-        with: { name: windows-archives, path: windows-archives.tar.gz, compression-level: 0, retention-days: 7 }
+        with: { name: windows-archives, path: out, retention-days: 7 }
