@@ -1,0 +1,116 @@
+# Makes what `format-samples.yml` could not on 2026-12-29: xar with files in it (the option of the
+# folder is only for taking out), a capsule and TE of EDK2, and a volume of LVM striped over two
+# partitions of one disk. Everything in them is made up here.
+# Goes in `.github/workflows/` of a repository. Only the OK lines of each `log.txt` count.
+name: format-samples-2
+
+on: workflow_dispatch
+
+permissions: {}
+
+env:
+  # The files that go into the archives. `python3 originals.py FOLDER`
+  SOURCE: |
+    import os, random, sys
+    root = sys.argv[1]
+    rng = random.Random(1)
+    def put(name, data):
+        path = os.path.join(root, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(data)
+    text = b"".join(b"%06d the quick brown fox jumps over the lazy dog\n" % n for n in range(3000))
+    noise = rng.randbytes(90000)
+    put("tree/text.txt", text)
+    put("tree/noise.bin", noise)
+    put("tree/zeros.bin", bytes(300000))
+    put("tree/empty.txt", b"")
+    put("tree/odd.txt", b"odd")
+    put("tree/folder/deep/bottom.txt", b"at the bottom\n" * 50)
+    put("tree/" + "long-name-" + "abcdefghij" * 8 + ".txt", b"long\n")
+    put("big.bin", (text + noise) * 4)
+  # A program with no system around it, for every processor.
+  PROGRAM: |
+    int table[64] = {1, 2, 3};
+    int blank[256];
+    const char words[] = "some words that are only read";
+    int add(int a, int b) { return a + b + table[a & 63]; }
+    int more(int a) { blank[a & 255] = add(a, 1); return blank[a & 255]; }
+    int _start(void) { return more(3); }
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Samples
+        shell: bash
+        run: |
+          set +e -u
+          export LC_ALL=C.UTF-8 DEBIAN_FRONTEND=noninteractive
+          root=$PWD; out=$root/out; src=$root/src; tree=$src/tree; mkdir -p $out work tools
+          note() { echo "$*" | tee -a $out/log.txt; }
+          try() { local what="$1"; shift; if "$@" >>$out/log.txt 2>&1; then note "OK   $what"; else note "FAIL $what"; fi; }
+          sudo apt-get update >/dev/null
+          for p in lvm2 g++ gcc-mingw-w64-x86-64 gcc-mingw-w64-i686 uuid-dev python3-setuptools; do
+            sudo apt-get install -y --no-install-recommends $p >work/apt.txt 2>&1 || { note "FAIL package $p"; tail -3 work/apt.txt >> $out/log.txt; }
+          done
+          printf '%s\n' "$SOURCE" > originals.py; python3 originals.py $src; printf '%s\n' "$PROGRAM" > work/program.c
+          (cd $src && find . -type f -print0 | sort -z | xargs -0 sha256sum) > $out/sums.txt
+
+          # ---- UEFI, by the tools of EDK2. A TE wants its sections in the file as they are in memory.
+          d=$out/uefi; mkdir -p $d
+          try "EDK2: source" git clone -q --depth 1 https://github.com/tianocore/edk2 tools/edk2
+          (cd tools/edk2 && git submodule update -q --init --depth 1 BaseTools/Source/C/BrotliCompress/brotli) >>$out/log.txt 2>&1
+          make -C tools/edk2/BaseTools/Source/C -j4 > work/edk2.txt 2>&1 || { note "FAIL EDK2: built"; tail -30 work/edk2.txt >> $out/log.txt; }
+          bin=$root/tools/edk2/BaseTools/Source/C/bin
+          for t in x86_64 i686; do
+            try "efi $t" $t-w64-mingw32-gcc -nostdlib -Wl,--subsystem,11 -Wl,-e,add -Wl,--section-alignment,512 -Wl,--file-alignment,512 -o $d/$t.efi work/program.c
+            try "TE $t" $bin/GenFw -e DXE_DRIVER -t -o $d/$t.te $d/$t.efi
+          done
+          try "section" $bin/GenSec -s EFI_SECTION_PE32 -o work/pe.sec $d/x86_64.efi
+          try "section te" $bin/GenSec -s EFI_SECTION_TE -o work/te.sec $d/x86_64.te
+          try "file" $bin/GenFfs -t EFI_FV_FILETYPE_DRIVER -g 11111111-2222-3333-4444-555555555555 -o work/pe.ffs -i work/pe.sec
+          try "file te" $bin/GenFfs -t EFI_FV_FILETYPE_DRIVER -g 11111112-2222-3333-4444-555555555555 -o work/te.ffs -i work/te.sec
+          printf '[options]\nEFI_BLOCK_SIZE = 0x1000\nEFI_NUM_BLOCKS = 0x20\n[attributes]\nEFI_FVB2_ALIGNMENT_16 = TRUE\nEFI_ERASE_POLARITY = 1\nEFI_READ_STATUS = TRUE\nEFI_FILE_SYSTEM_GUID = 8c8ce578-8a3d-4f1c-9935-896185c32dd3\n[files]\nEFI_FILE_NAME = work/pe.ffs\nEFI_FILE_NAME = work/te.ffs\n' > work/fv.inf
+          try "volume" $bin/GenFv -i work/fv.inf -o $d/volume.fv
+          printf '[options]\nEFI_CAPSULE_GUID = 3B6686BD-0D76-4030-B70E-B5519E2FC5A0\nEFI_CAPSULE_HEADER_SIZE = 0x20\nEFI_CAPSULE_FLAGS = PersistAcrossReset\n[files]\nEFI_FILE_NAME = %s\n' $d/volume.fv > work/cap.inf
+          try "capsule" $bin/GenFv -c -i work/cap.inf -o $d/volume.cap
+
+          # ---- LVM striped over two partitions of one disk
+          d=$out/lvm; mkdir -p $d; truncate -s 82M $d/stripes.img
+          printf 'label: gpt\n,40M\n,40M\n' | sfdisk -q $d/stripes.img >>$out/log.txt 2>&1
+          a=$(sudo losetup -P -f --show $d/stripes.img); sleep 1
+          try "LVM striped" sudo sh -ec "pvcreate -q ${a}p1 ${a}p2; vgcreate -q both ${a}p1 ${a}p2; lvcreate -q -y -i 2 -I 64k -n stripes -L 16M both; lvcreate -q -y -n across -L 48M both; mkfs.ext4 -q -d $tree /dev/both/stripes; mkfs.ext4 -q -d $tree /dev/both/across"
+          for v in both/stripes both/across; do (sudo cat /dev/$v | sha256sum | sed "s,-,$v,") >> $out/lvm-sums.txt; done
+          sync; sudo vgchange -an >>$out/log.txt 2>&1; sudo losetup -D
+          sudo chown -R "$(id -u)" $out; tar -czf linux-formats-2.tar.gz -C $root out
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: linux-formats-2, path: linux-formats-2.tar.gz, compression-level: 0, retention-days: 7 }
+
+  macos:
+    runs-on: macos-15-intel
+    timeout-minutes: 15
+    steps:
+      - name: Samples
+        shell: bash
+        run: |
+          set +e -u
+          export LC_ALL=en_US.UTF-8
+          root=$PWD; out=$root/out; src=$root/src; d=$out/xar; mkdir -p $d work
+          note() { echo "$*" | tee -a $out/log.txt; }
+          try() { local what="$1"; shift; if "$@" >>$out/log.txt 2>&1; then note "OK   $what"; else note "FAIL $what"; fi; }
+          sw_vers | tee $out/log.txt; xar --version >> $out/log.txt 2>&1
+          printf '%s\n' "$SOURCE" > originals.py; python3 originals.py $src
+          (cd $src && find . -type f -print0 | sort -z | xargs -0 shasum -a 256) > $out/sums.txt
+          cp -R $src/tree work/tree; ln work/tree/text.txt work/tree/again.txt; ln -s text.txt work/tree/way; xattr -w user.note "a note" work/tree/odd.txt
+          cd work
+          for c in none gzip bzip2 lzma; do try "xar $c" xar -cf $d/$c.xar --compression $c tree; done
+          for s in none sha1 sha256 sha512; do try "xar sum $s" xar -cf $d/sum-$s.xar --toc-cksum $s --file-cksum $s tree; done
+          try "xar links" xar -cf $d/links.xar --link-same tree
+          for f in $d/*; do xar -tf $f > "$out/list-$(basename $f).txt" 2>&1; [ $(grep -c . "$out/list-$(basename $f).txt") -gt 8 ] || note "FAIL $(basename $f): it has not all the files"; done
+          cd $root; tar -czf mac-formats-2.tar.gz out
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: mac-formats-2, path: mac-formats-2.tar.gz, compression-level: 0, retention-days: 7 }
