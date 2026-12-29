@@ -1,0 +1,371 @@
+# Makes the archive samples that 7-Zip and RAR 7 of this computer cannot: lzip (version 0 included),
+# zstd (0.7 included), ZIP methods, SZDD, RAR 4, the 7-Zip ZS methods and the tars of GNU tar.
+# Everything in them is made up here. Goes in `.github/workflows/` of a repository.
+# Every sample is read back by its own tool or another and compared; what fails is told in the
+# `log.txt` of the download, and the rest goes on. Only OK lines prove a sample.
+name: archive-samples
+
+on: workflow_dispatch
+
+permissions: {}
+
+env:
+  # The originals, the same on both systems. `originals.py FOLDER`
+  SOURCE: |
+    import math, os, random, struct, sys
+    root = sys.argv[1]
+    rng = random.Random(1)
+    def put(name, data):
+        path = os.path.join(root, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(data)
+    text = b"".join(b"%06d the quick brown fox jumps over the lazy dog\r\n" % n for n in range(3000))
+    noise = rng.randbytes(90000)
+    put("one/text.txt", text)
+    put("one/noise.bin", noise)
+    put("one/zeros.bin", bytes(300000))
+    put("one/empty.txt", b"")
+    put("one/byte.txt", b"x")
+    put("one/big.bin", (text + noise) * 4)
+    put("one/wide.bin", noise + bytes(20000000) + noise)
+    put("one/wave.bin", b"".join(struct.pack("<hh", int(20000 * math.sin(i / 25)), int(9000 * math.sin(i / 7))) for i in range(40000)))
+    pixels = bytes(v for y in range(200) for x in range(200) for v in (x, y, (x + y) // 2))
+    put("one/picture.bmp", b"BM" + struct.pack("<IHHIIiiHHIIiiII", 54 + len(pixels), 0, 0, 54, 40, 200, 200, 1, 24, 0, len(pixels), 2835, 2835, 0, 0) + pixels)
+    put("tree/text.txt", text)
+    put("tree/noise.bin", noise)
+    put("tree/empty.txt", b"")
+    put("tree/folder/deep/bottom.txt", b"at the bottom\n" * 50)
+    put("tree/Gr\u00f6\u00dfe \u65e5\u672c.txt", b"wide\n")
+    put("tree/" + "long-name-" + "abcdefghij" * 12 + ".txt", b"long\n")
+    for n in range(300):
+        put("small/%03d.json" % n, b'{"id": %d, "name": "item %d", "tags": ["alpha", "beta"], "price": %d}\n' % (n, n, rng.randrange(1000)))
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y lzip plzip clzip tarlz zstd xz-utils lz4 lzop brotli ncompress pigz mscompress zip unzip 7zip clang cmake zlib1g-dev libbz2-dev liblzma-dev libzstd-dev libssl-dev
+      - name: Samples
+        shell: bash
+        run: |
+          set +e -u
+          export LC_ALL=C.UTF-8
+          root=$PWD
+          out=$root/out
+          src=$root/src
+          mkdir -p $out work tools
+          printf '%s\n' "$SOURCE" > originals.py
+          python3 originals.py $src
+          note() { echo "$*" | tee -a $out/log.txt; }
+          try() { local what="$1"; shift; if "$@" >>$out/log.txt 2>&1; then note "OK   $what"; else note "FAIL $what"; fi; }
+          # same SAMPLE ORIGINAL DECODER...: the sample is not empty and DECODER SAMPLE gives ORIGINAL.
+          same() {
+            local sample="$1" original="$2"; shift 2
+            if [ -s "$sample" ] && "$@" "$sample" 2>>$out/log.txt | cmp -s - "$original"; then note "OK   ${sample#$out/}"; else note "FAIL ${sample#$out/}"; fi
+          }
+          # tree_same SAMPLE FOLDER UNPACKER...: UNPACKER, run in an empty folder, gives the files of FOLDER.
+          tree_same() {
+            local sample="$1" folder="$2"; shift 2
+            rm -rf work/x; mkdir -p work/x
+            if [ -s "$sample" ] && (cd work/x && "$@" "$sample") >>$out/log.txt 2>&1 && diff -r "work/x/$folder" "$src/$folder" >>$out/log.txt 2>&1
+            then note "OK   ${sample#$out/}"; else note "FAIL ${sample#$out/}"; fi
+          }
+          (cd $src && find . -type f -print0 | sort -z | xargs -0 sha256sum) > $out/sums.txt
+          one=$src/one
+          seven=$(command -v 7z || command -v 7zz)
+          dpkg-query -W lzip plzip clzip tarlz zstd xz-utils lz4 lzop brotli ncompress pigz mscompress zip unzip 7zip > $out/versions.txt
+
+          # ---- lzip
+          d=$out/lzip; mkdir -p $d
+          for l in 0 6 9; do lzip -$l -c $one/text.txt > $d/level-$l-text.txt.lz; same $d/level-$l-text.txt.lz $one/text.txt lzip -dc; done
+          lzip -9 -b 100kB -c $one/big.bin > $d/members-big.bin.lz; same $d/members-big.bin.lz $one/big.bin lzip -dc
+          plzip -9 -n 4 -B 64KiB -c $one/big.bin > $d/plzip-big.bin.lz; same $d/plzip-big.bin.lz $one/big.bin plzip -dc
+          clzip -9 -c $one/text.txt > $d/clzip-text.txt.lz; same $d/clzip-text.txt.lz $one/text.txt clzip -dc
+          lzip -c $one/empty.txt > $d/empty.txt.lz; same $d/empty.txt.lz $one/empty.txt lzip -dc
+          for mode in no-solid bsolid dsolid asolid solid; do
+            tarlz -9 --$mode -C $src -cf $d/tarlz-$mode.tar.lz tree
+            tree_same $d/tarlz-$mode.tar.lz tree tarlz -xf
+          done
+          tar --lzip -C $src -cf $d/gnutar.tar.lz tree; tree_same $d/gnutar.tar.lz tree tar --lzip -xf
+          # Old lzip, built here, to have members of format version 0. The version is read from each.
+          for v in 1.0 1.2 1.3 1.4; do
+            try "lzip $v: fetched and built" bash -c "cd tools && curl -fsSL https://download.savannah.nongnu.org/releases/lzip/old/lzip-$v.tar.bz2 | tar -xj && cd lzip-$v && ./configure && make CXXFLAGS='-O1 -w -std=gnu++98 -fpermissive -include cstdio -include cstring -include cstdlib -include climits -include stdint.h'"
+            old=$root/tools/lzip-$v/lzip
+            if [ -x $old ]; then
+              for f in text.txt noise.bin; do
+                $old -9 -c $one/$f > work/old.lz
+                version=$(od -An -tu1 -j4 -N1 work/old.lz | tr -d ' ')
+                name=$d/lzip-$v-format$version-$f.lz
+                cp work/old.lz $name
+                same $name $one/$f $old -dc
+              done
+            fi
+          done
+
+          # ---- zstd
+          d=$out/zstd; mkdir -p $d $d/unsupported
+          z() { local name="$1" f="$2"; shift 2; zstd -q -f "$@" $one/$f -o $d/$name.zst 2>>$out/log.txt; same $d/$name.zst $one/$f zstd -q -dc --long=31; }
+          z level-1 text.txt -1
+          z level-19 text.txt -19
+          z ultra-22 text.txt --ultra -22
+          z fast-5 text.txt --fast=5
+          z no-check text.txt --no-check
+          z no-content-size text.txt --no-content-size
+          z threads wide.bin -T4
+          z long-27 wide.bin --long=27
+          z empty empty.txt
+          pzstd -q -f -p 4 $one/big.bin -o $d/pzstd.zst; same $d/pzstd.zst $one/big.bin zstd -q -dc
+          try "zstd: dictionary trained" zstd -q -f --train $src/small/*.json -o work/dict --maxdict=4096
+          zstd -q -f -D work/dict $src/small/007.json -o $d/unsupported/needs-dictionary.zst
+          cp work/dict $d/unsupported/dictionary
+          same $d/unsupported/needs-dictionary.zst $src/small/007.json zstd -q -D work/dict -dc
+          for format in gzip xz lzma lz4; do
+            case $format in gzip) e=gz ;; *) e=$format ;; esac
+            mkdir -p $d/format
+            try "zstd --format=$format" zstd -q -f --format=$format $one/text.txt -o $d/format/text.txt.$e
+          done
+          tar --zstd -C $src -cf $d/gnutar.tar.zst tree; tree_same $d/gnutar.tar.zst tree tar --zstd -xf
+          tar -I 'zstd -19 --long=27' -C $src -cf $d/gnutar-long.tar.zst tree; tree_same $d/gnutar-long.tar.zst tree tar --zstd -xf
+          try "zstd 0.7.5: fetched and built" bash -c "git clone -q --depth 1 --branch v0.7.5 https://github.com/facebook/zstd tools/zstd07 && make -C tools/zstd07 CFLAGS='-O2 -w'"
+          if [ -x tools/zstd07/zstd ]; then
+            tools/zstd07/zstd -f $one/text.txt -o $d/unsupported/v07-text.txt.zst 2>>$out/log.txt
+            same $d/unsupported/v07-text.txt.zst $one/text.txt tools/zstd07/zstd -dc
+            od -An -tx1 -N4 $d/unsupported/v07-text.txt.zst >> $out/log.txt
+          fi
+
+          # ---- xz
+          d=$out/xz; mkdir -p $d
+          x() { local name="$1" f="$2"; shift 2; xz -c "$@" $one/$f > $d/$name.xz 2>>$out/log.txt; same $d/$name.xz $one/$f xz -dc; }
+          x arm64 big.bin --arm64 --lzma2
+          x x86 big.bin --x86 --lzma2
+          x delta-arm wave.bin --delta=dist=4 --arm --lzma2
+          x blocks big.bin -T4 --block-size=64KiB
+          x no-check text.txt --check=none
+          x extreme text.txt -9e
+
+          # ---- gzip and the tars of GNU tar
+          d=$out/gzip; mkdir -p $d
+          gzip -9 -c $one/text.txt > $d/gzip-text.txt.gz; same $d/gzip-text.txt.gz $one/text.txt gzip -dc
+          gzip --rsyncable -c $one/big.bin > $d/rsyncable-big.bin.gz; same $d/rsyncable-big.bin.gz $one/big.bin gzip -dc
+          pigz -c -i -b 32 $one/big.bin > $d/pigz-independent-big.bin.gz; same $d/pigz-independent-big.bin.gz $one/big.bin gzip -dc
+          pigz -K -c $one/text.txt > $d/pigz-text.zip; same $d/pigz-text.zip $one/text.txt unzip -p
+          d=$out/tar; mkdir -p $d
+          mkdir -p $src/sparse
+          truncate -s 1M $src/sparse/holes.bin
+          printf 'first piece' | dd of=$src/sparse/holes.bin conv=notrunc status=none
+          printf 'last piece' | dd of=$src/sparse/holes.bin bs=1 seek=1048000 conv=notrunc status=none
+          for i in 1 2 3 4 5 6 7 8; do printf 'piece %d' $i | dd of=$src/sparse/many.bin bs=64K seek=$((i * 2)) conv=notrunc status=none; done
+          echo after > $src/sparse/then.txt
+          (cd $src && sha256sum sparse/*) >> $out/sums.txt
+          for format in gnu oldgnu; do
+            tar --format=$format --sparse -C $src -czf $d/sparse-$format.tar.gz sparse; tree_same $d/sparse-$format.tar.gz sparse tar -xzf
+          done
+          for v in 0.0 0.1 1.0; do
+            tar --format=posix --sparse --sparse-version=$v -C $src -czf $d/sparse-pax-$v.tar.gz sparse; tree_same $d/sparse-pax-$v.tar.gz sparse tar -xzf
+          done
+          for format in gnu posix; do
+            tar --format=$format -C $src -czf $d/$format.tar.gz tree; tree_same $d/$format.tar.gz tree tar -xzf
+          done
+          tar --format=posix --xattrs --acls -C $src -czf $d/xattrs.tar.gz tree; tree_same $d/xattrs.tar.gz tree tar -xzf
+          tar -g work/snapshot -C $src -czf $d/incremental.tar.gz tree; tree_same $d/incremental.tar.gz tree tar -xzf
+
+          # ---- streams that are not read
+          d=$out/unsupported-streams; mkdir -p $d
+          lz4 -q -f $one/text.txt $d/text.txt.lz4; same $d/text.txt.lz4 $one/text.txt lz4 -q -dc
+          lz4 -q -f -l $one/text.txt $d/legacy-text.txt.lz4; same $d/legacy-text.txt.lz4 $one/text.txt lz4 -q -dc
+          lzop -q -f -o $d/text.txt.lzo $one/text.txt; same $d/text.txt.lzo $one/text.txt lzop -dc
+          brotli -f -o $d/text.txt.br $one/text.txt; same $d/text.txt.br $one/text.txt brotli -dc
+          compress -c $one/text.txt > $d/text.txt.Z; same $d/text.txt.Z $one/text.txt uncompress -c
+
+          # ---- SZDD, by mscompress (a free program, not Microsoft's COMPRESS)
+          d=$out/szdd; mkdir -p $d work/szdd
+          for f in text.txt noise.bin zeros.bin byte.txt empty.txt picture.bmp; do
+            cp $one/$f work/szdd/$f
+            # It adds "_" to the name and keeps the original.
+            (cd work/szdd && mscompress $f) >>$out/log.txt 2>&1
+            if [ -f work/szdd/${f}_ ]; then
+              cp work/szdd/${f}_ $d/
+              if msexpand < $d/${f}_ 2>>$out/log.txt | cmp -s - $one/$f; then note "OK   szdd/${f}_"; else note "FAIL szdd/${f}_"; fi
+            else note "FAIL szdd/$f: not made"; fi
+          done
+
+          # ---- ZIP by Info-ZIP
+          d=$out/zip-infozip; mkdir -p $d
+          zipped() { local name="$1"; shift; (cd $src && zip -q "$@" $d/$name.zip tree) >>$out/log.txt 2>&1; }
+          zipped deflate -r -9; zipped stored -r -0; zipped bzip2 -r -Z bzip2; zipped descriptors -r -fd; zipped zip64 -r -fz
+          for n in deflate stored bzip2 descriptors zip64; do tree_same $d/$n.zip tree unzip -q; done
+          zipped zipcrypto -r -P senha; tree_same $d/zipcrypto.zip tree unzip -q -P senha
+          (cd $src && zip -q -r - tree) > $d/to-a-pipe.zip; tree_same $d/to-a-pipe.zip tree unzip -q
+          zipped split -r -s 64k
+          try "zip-infozip: split set read by 7-Zip" $seven t $d/split.zip
+          (cd $src && echo "a comment" | zip -q -r -z $d/comment.zip tree) >>$out/log.txt 2>&1; tree_same $d/comment.zip tree unzip -q
+          ln -s text.txt $src/tree/link; zipped symlink -r -y; try "zip-infozip/symlink.zip" unzip -tq $d/symlink.zip; rm $src/tree/link
+
+          # ---- ZIP with the other methods, by libzip
+          cat > zipm.c <<'EOF'
+          /* zipm METHOD OUT.zip PASSWORD|- FILE... */
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <zip.h>
+          int main(int argc, char **argv) {
+              int error = 0, method = atoi(argv[1]);
+              zip_t *za = zip_open(argv[2], ZIP_CREATE | ZIP_TRUNCATE, &error);
+              if (!za) return 1;
+              for (int i = 4; i < argc; i++) {
+                  zip_source_t *s = zip_source_file(za, argv[i], 0, 0);
+                  zip_int64_t at = s ? zip_file_add(za, argv[i], s, ZIP_FL_ENC_UTF_8) : -1;
+                  if (at < 0 || zip_set_file_compression(za, at, method, 0) < 0 ||
+                      (strcmp(argv[3], "-") && zip_file_set_encryption(za, at, ZIP_EM_AES_256, argv[3]) < 0)) {
+                      fprintf(stderr, "%s: %s\n", argv[i], zip_strerror(za));
+                      return 1;
+                  }
+              }
+              if (zip_close(za) < 0) { fprintf(stderr, "%s\n", zip_strerror(za)); return 1; }
+              return 0;
+          }
+          EOF
+          try "libzip 1.12.1: fetched and built" bash -c "cd tools && curl -fsSL https://libzip.org/download/libzip-1.12.1.tar.xz | tar -xJ && cmake -S libzip-1.12.1 -B build -DBUILD_SHARED_LIBS=OFF -DBUILD_TOOLS=OFF -DBUILD_REGRESS=OFF -DBUILD_EXAMPLES=OFF -DBUILD_DOC=OFF -DENABLE_GNUTLS=OFF -DENABLE_MBEDTLS=OFF && cmake --build build -j4"
+          try "zipm compiled" gcc -O1 zipm.c -Itools/libzip-1.12.1/lib -Itools/build -o tools/zipm tools/build/lib/libzip.a -lz -lbz2 -llzma -lzstd -lcrypto
+          d=$out/zip-libzip; mkdir -p $d
+          files=$(cd $src && find tree -type f | sort)
+          for m in 12:bzip2 14:lzma 93:zstd 95:xz; do
+            for password in - senha; do
+              name=${m#*:}; [ $password = - ] || name=$name-aes256
+              (cd $src && IFS=$'\n' && $root/tools/zipm ${m%:*} $d/$name.zip $password $files) >>$out/log.txt 2>&1
+              # Read back by 7-Zip, which is not the writer.
+              p=(); [ $password = - ] || p=(-psenha)
+              tree_same $d/$name.zip tree $seven x "${p[@]}"
+              $seven l -slt $d/$name.zip | grep -m3 '^Method' >> $out/log.txt
+            done
+          done
+
+          # ---- ZIP with Shrink, Reduce and Implode, by hwzip
+          try "hwzip 2.4: fetched and built" bash -c "cd tools && curl -fsSLO https://www.hanshq.net/files/hwzip/hwzip-2.4.zip && echo '5a3fecfaf362972673d40ca0611622cfa94170c70029fbd8c9aa64a9e7d387ac  hwzip-2.4.zip' | sha256sum -c && unzip -q -o hwzip-2.4.zip && cd \$(dirname \$(find . -name hwzip.c | head -n 1)) && clang generate_tables.c && ./a.out > tables.c && clang -O3 -DNDEBUG -o $root/tools/hwzip crc32.c deflate.c huffman.c hwzip.c implode.c lz77.c reduce.c shrink.c tables.c zip.c"
+          d=$out/zip-old-methods; mkdir -p $d
+          for m in store shrink reduce implode deflate; do
+            (cd $one && $root/tools/hwzip create -m $m $d/$m.zip text.txt noise.bin zeros.bin byte.txt empty.txt) >>$out/log.txt 2>&1
+            rm -rf work/x; mkdir -p work/x
+            if (cd work/x && unzip -q $d/$m.zip) >>$out/log.txt 2>&1 && (cd work/x && for f in *; do cmp "$f" "$one/$f" || exit 1; done) && [ "$(ls work/x | wc -l)" = 5 ]
+            then note "OK   zip-old-methods/$m.zip"; else note "FAIL zip-old-methods/$m.zip"; fi
+            unzip -v $d/$m.zip >> $out/log.txt
+          done
+
+          cp -r $src $out/originals
+          tar -C $out -czf linux-archives.tar.gz .
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: linux-archives, path: linux-archives.tar.gz, compression-level: 0, retention-days: 7 }
+
+  # RAR 4, which RAR 7 no longer makes, and the methods of 7-Zip ZS. Nothing is installed: the two
+  # installers are only unpacked.
+  windows:
+    runs-on: windows-2025
+    steps:
+      - name: Samples
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $root = (Get-Location).Path
+          $out = "$root\out"
+          New-Item -ItemType Directory -Force $out, "$root\tools" | Out-Null
+          Set-Content originals.py $env:SOURCE -Encoding utf8
+          python originals.py "$root\src"
+          $src = "$root\src"
+          function Add-Note($text) { Write-Host $text; Add-Content "$out\log.txt" $text -Encoding utf8 }
+          function Add-Result($good, $what) { if ($good) { Add-Note "OK   $what" } else { Add-Note "FAIL $what" } }
+          Get-ChildItem $src -Recurse -File | ForEach-Object { "$((Get-FileHash $_.FullName).Hash)  $($_.FullName.Substring($src.Length + 1))" } | Set-Content "$out\sums.txt" -Encoding utf8
+
+          function Get-Tool($url, $file, $folder) {
+              curl.exe -fsSL -o "$root\tools\$file" $url
+              Add-Note "$file sha256 $((Get-FileHash "$root\tools\$file").Hash)"
+              7z x -y "-o$root\tools\$folder" "$root\tools\$file" | Out-Null
+          }
+
+          # ---- RAR 4, with the last RAR that writes it
+          Get-Tool 'https://www.rarlab.com/rar/winrar-x64-624.exe' 'winrar-x64-624.exe' 'rar624'
+          $rar = "$root\tools\rar624\Rar.exe"
+          if (Test-Path $rar) {
+              Add-Note "$(& $rar | Select-Object -First 3 | Out-String)"
+              $d = "$out\rar4"
+              New-Item -ItemType Directory -Force $d | Out-Null
+              function Add-Rar($name, $folder, [string[]]$switches, $password = '-', $first = "$name.rar") {
+                  Push-Location $src
+                  & $rar a -idq -ma4 -r @switches "$d\$name.rar" $folder | Add-Content "$out\log.txt"
+                  Pop-Location
+                  $found = Get-ChildItem "$d\$first" -ErrorAction SilentlyContinue | Sort-Object { [int]($_.Name -replace '.*part(\d+).*', '$1' -replace '\D', '') } | Select-Object -First 1
+                  $path = if ($found) { $found.FullName } else { "$d\$first" }
+                  if (-not (Test-Path $path)) { Add-Result $false "rar4/$first not made"; return }
+                  & $rar t -idq "-p$password" $path | Add-Content "$out\log.txt"
+                  $good = $LASTEXITCODE -eq 0
+                  # "Rar!" 1A 07 00 is RAR 4; an SFX has its program first.
+                  if ($first -like '*.rar') { $good = $good -and ([BitConverter]::ToString([IO.File]::ReadAllBytes($path), 0, 7) -eq '52-61-72-21-1A-07-00') }
+                  Add-Result $good "rar4/$first"
+              }
+              foreach ($m in 0..5) { Add-Rar "m$m" 'tree' @("-m$m") }
+              foreach ($md in '64k', '512k', '4m') { Add-Rar "md$md" 'one' @('-m5', "-md$md") }
+              Add-Rar 'solid' 'tree' @('-s', '-m5')
+              Add-Rar 'filter-ppmd' 'one' @('-m5', '-mct+')
+              Add-Rar 'filter-delta' 'one' @('-m5', '-mcd+')
+              Add-Rar 'filter-exe' 'one' @('-m5', '-mce+')
+              Add-Rar 'filter-color' 'one' @('-m5', '-mcc+')
+              Add-Rar 'filter-audio' 'one' @('-m5', '-mca+')
+              Add-Rar 'filters-off' 'one' @('-m5', '-mc-')
+              Add-Rar 'password' 'tree' @('-psenha') 'senha'
+              Add-Rar 'password-stored' 'tree' @('-psenha', '-m0') 'senha'
+              Add-Rar 'password-solid' 'tree' @('-psenha', '-s') 'senha'
+              Add-Rar 'password-headers' 'tree' @('-hpsenha') 'senha'
+              Add-Rar 'password-wide' 'tree' @("-pp`u{00E4}ssw`u{00F6}rd") "p`u{00E4}ssw`u{00F6}rd"
+              Add-Rar 'volumes' 'one' @('-v100k') '-' 'volumes.part*.rar'
+              Add-Rar 'volumes-old-names' 'one' @('-v100k', '-vn')
+              Add-Rar 'volumes-stored' 'one' @('-v4m', '-m0', '-vn')
+              Add-Rar 'volumes-password' 'one' @('-v100k', '-psenha') 'senha' 'volumes-password.part*.rar'
+              Add-Rar 'volumes-solid' 'one' @('-v100k', '-s') '-' 'volumes-solid.part*.rar'
+              Add-Rar 'recovery' 'tree' @('-rr5p')
+              Add-Rar 'times' 'tree' @('-tsm', '-tsc', '-tsa')
+              Set-Content "$root\comment.txt" 'an archive comment'
+              Add-Rar 'comment' 'tree' @("-z$root\comment.txt")
+              foreach ($sfx in 'Default', 'WinCon') {
+                  Push-Location $src
+                  & $rar a -idq -ma4 -r "-sfx$root\tools\rar624\$sfx.SFX" "$d\sfx-$sfx.exe" tree | Add-Content "$out\log.txt"
+                  Pop-Location
+                  & $rar t -idq "$d\sfx-$sfx.exe" | Add-Content "$out\log.txt"
+                  Add-Result ($LASTEXITCODE -eq 0) "rar4/sfx-$sfx.exe"
+              }
+          } else { Add-Result $false 'RAR 6.24: not fetched' }
+
+          # ---- 7-Zip ZS
+          Get-Tool 'https://github.com/7-Zip-ZS/7-Zip-zstd/releases/download/v26.05-v1.5.7-R1/7z26.05-zstd-x64.exe' '7zzs.exe' 'zs'
+          $zs = "$root\tools\zs\7z.exe"
+          if (Test-Path $zs) {
+              $d = "$out\7z-zs"
+              New-Item -ItemType Directory -Force $d | Out-Null
+              function Add-Seven($name, [string[]]$switches, $password = '') {
+                  Push-Location $src
+                  & $zs a @switches "$d\$name" tree | Add-Content "$out\log.txt"
+                  Pop-Location
+                  & $zs t "-p$password" "$d\$name" | Add-Content "$out\log.txt"
+                  Add-Result ($LASTEXITCODE -eq 0) "7z-zs/$name"
+                  & $zs l -slt "-p$password" "$d\$name" | Select-String '^Method' | Select-Object -First 3 | ForEach-Object Line | Add-Content "$out\log.txt"
+              }
+              foreach ($m in 'zstd', 'brotli', 'lz4', 'lz5', 'lizard', 'flzma2') { Add-Seven "$m.7z" @('-t7z', "-m0=$m") }
+              Add-Seven 'zstd-password.7z' @('-t7z', '-m0=zstd', '-psenha', '-mhe=on') 'senha'
+              Add-Seven 'bcj-zstd.7z' @('-t7z', '-m0=bcj', '-m1=zstd')
+              Add-Seven 'zstd.zip' @('-tzip', '-mm=zstd')
+              foreach ($t in 'zstd', 'brotli', 'lz4', 'lz5', 'lizard') {
+                  $ext = @{ zstd = 'zst'; brotli = 'br'; lz4 = 'lz4'; lz5 = 'lz5'; lizard = 'liz' }[$t]
+                  & $zs a "-t$t" "$d\text.txt.$ext" "$src\one\text.txt" | Add-Content "$out\log.txt"
+                  & $zs t "$d\text.txt.$ext" | Add-Content "$out\log.txt"
+                  Add-Result ($LASTEXITCODE -eq 0) "7z-zs/text.txt.$ext"
+              }
+          } else { Add-Result $false '7-Zip ZS: not fetched' }
+
+          Copy-Item -Recurse $src "$out\originals"
+          tar -C $out -czf windows-archives.tar.gz .
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: windows-archives, path: windows-archives.tar.gz, compression-level: 0, retention-days: 7 }
