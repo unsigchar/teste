@@ -1,0 +1,163 @@
+# Volumes of UDF as a Mac writes them, with resource forks and what the Finder keeps, and how the Mac
+# itself reads those kept as UDF 1.02 tells. Everything in them is made up here. Goes in
+# `.github/workflows/` of a repository. What cannot be made is told in `log.txt`, and the rest goes on.
+name: udf-mac-samples
+
+on: workflow_dispatch
+
+permissions: {}
+
+env:
+  # The files, with their forks. `python3 source.py FOLDER`
+  SOURCE: |
+    import os, subprocess, sys
+    root = sys.argv[1]
+    os.makedirs(os.path.join(root, "folder"))
+    def put(name, data, finder=None, fork=None, note=None):
+        path = os.path.join(root, name)
+        if data is not None:
+            with open(path, "wb") as f:
+                f.write(data)
+        if fork is not None:
+            with open(path + "/..namedfork/rsrc", "wb") as f:
+                f.write(fork)
+        if finder is not None:
+            subprocess.run(["xattr", "-wx", "com.apple.FinderInfo", finder.hex(), path], check=True)
+        if note is not None:
+            subprocess.run(["xattr", "-w", "user.note", note, path], check=True)
+    # Type, creator, flags (a colour), place and folder; then icon, flags, comment and where it was.
+    info = b"TEXTttxt" + bytes.fromhex("0004010203040000" "00000000000000000000000000000000")
+    put("plain.txt", b"plain\n")
+    put("finder.txt", b"finder\n", finder=info)
+    put("fork.txt", b"fork\n", fork=b"a small fork\n")
+    put("both.txt", b"both\n", finder=info, fork=bytes(range(256)) * 4)
+    put("folder/big.bin", b"big\n" * 1000, finder=info, fork=b"".join(b"%07d\n" % n for n in range(40000)))
+    put("note.txt", b"note\n", note="a note")
+    # A window of 0102 0304 0506 0708, flags, a place and a view.
+    put("folder", None, finder=bytes.fromhex("01020304050607080004090a0b0c0000" "00000000000000000000000000000000"))
+  # `python3 patch.py FROM TO`
+  PATCH: |
+    # patch.py FROM TO: gives the first files of a UDF volume a Finder info of known numbers and a
+    # resource fork, as UDF 1.02 keeps them, so that the system can be asked how it reads them.
+    import struct, sys
+
+    def crc(data):
+        out = 0
+        for b in data:
+            out ^= b << 8
+            for _ in range(8):
+                out = (out << 1 ^ 0x1021) & 0xFFFF if out & 0x8000 else out << 1 & 0xFFFF
+        return out
+
+    def seal(d, size):
+        d[8:12] = struct.pack("<HH", crc(d[16:size]), size - 16)
+        d[4] = (sum(d[:4]) + sum(d[5:16])) & 255
+
+    def attribute(name, data):
+        size = 50 + len(data) + 3 & ~3
+        head = struct.pack("<IB3xIIB23s8x", 2048, 1, size, len(data) + 2, 0, name)
+        return (head + struct.pack("<H", sum(head) & 0xFFFF) + data).ljust(size, b"\0")
+
+    image = bytearray(open(sys.argv[1], "rb").read())
+    done = block = 0
+    for at in range(0, len(image) - 2048, 512):
+        # The volume says how long its blocks are.
+        if image[at:at + 2] == b"\6\0" and image[at + 217:at + 236] == b"*OSTA UDF Compliant":
+            block = struct.unpack("<I", image[at + 212:at + 216])[0]
+            break
+    assert block in (512, 2048), block
+    for at in range(0, len(image) - block, block):
+        kind = struct.unpack("<H", image[at:at + 2])[0]
+        if kind not in (261, 266):
+            continue
+        d = image[at:at + block]
+        size = 16 + struct.unpack("<H", d[10:12])[0]
+        if size == 16 or size > block or crc(d[16:size]) != struct.unpack("<H", d[8:10])[0] or d[27] not in (4, 5):
+            continue
+        head = 216 if kind == 266 else 176
+        old, places = struct.unpack("<II", d[head - 8:head])
+        # The numbers 1 to 32, then how long the fork is, twice.
+        fork = b"fork %d\n" % done * 10
+        info = bytes(6) + bytes(range(1, 33))
+        parts = [attribute(b"*UDF Mac FinderInfo", info + (struct.pack("<II", len(fork), len(fork)) if d[27] == 5 else b""))]
+        if d[27] == 5:
+            parts.append(attribute(b"*UDF Mac ResourceFork", fork))
+        body = b"".join(parts)
+        space = bytearray(struct.pack("<HHBBHHHIII", 262, 2, 0, 0, 0, 0, 0, struct.unpack("<I", d[12:16])[0], 24, 0xFFFFFFFF))
+        seal(space, 24)
+        space += body
+        new = d[:head] + space + d[head + old:head + old + places]
+        if len(new) > block:
+            print("no room at", at)
+            continue
+        new[head - 8:head - 4] = struct.pack("<I", len(space))
+        end = len(new)
+        seal(new, end)
+        image[at:at + block] = new.ljust(block, b"\0")
+        print("patched", "folder" if d[27] == 4 else "file", "at", at, "bytes", end)
+        done += 1
+    open(sys.argv[2], "wb").write(image)
+    print(done, "patched")
+
+jobs:
+  macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        # Intel only: the ones of ARM failed before.
+        os: [macos-15-intel, macos-26-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - name: Make the images
+        run: |
+          # GitHub stops at the first error; here what fails is told, and the rest goes on.
+          set +e -u
+          export LC_ALL=en_US.UTF-8
+          mkdir -p out mnt; sw_vers | tee out/log.txt
+          printf '%s\n' "$SOURCE" > source.py; printf '%s\n' "$PATCH" > patch.py
+          note() { echo "$*" | tee -a out/log.txt; }
+          try() { local what="$1"; shift; if "$@" >>out/log.txt 2>&1; then note "OK   $what"; else note "FAIL $what"; fi; }
+          # What the Mac says each file has: its Finder info, and the length and sum of its fork.
+          tell() { # folder, file to write
+            (cd "$1" && find . -print | sort | while IFS= read -r f; do
+              echo "== $f"; xattr "$f"; echo "finder: $(xattr -px com.apple.FinderInfo "$f" 2>/dev/null | tr -d ' \n')"
+              [ -f "$f" ] && [ -s "$f/..namedfork/rsrc" ] && echo "fork: $(wc -c < "$f/..namedfork/rsrc") $(shasum -a 256 < "$f/..namedfork/rsrc")"
+            done) > "$2" 2>&1; }
+          # Attaches an image, mounts it in `mnt` and gives its device in `dev`.
+          up() { dev=$(hdiutil attach -nomount "$1" | awk 'NR == 1 {print $1}'); shift; sudo mount -t udf "$@" "$dev" mnt >>out/log.txt 2>&1; }
+          down() { sync; sudo umount mnt 2>>out/log.txt; hdiutil detach "$dev" || { sleep 5; hdiutil detach "$dev" -force; }; }
+
+          python3 source.py src || note "FAIL source"
+          tell src out/expected.txt
+          for r in 1.02 1.50 2.00 2.01 2.50 2.60; do
+            hdiutil create -quiet -size 8m -layout NONE -type UDIF "udf$r.dmg" || continue
+            dev=$(hdiutil attach -nomount "udf$r.dmg" | awk 'NR == 1 {print $1}')
+            try "newfs_udf $r" sudo newfs_udf -r "$r" -v SAMPLES "$dev"
+            hdiutil detach "$dev"
+            if up "udf$r.dmg"; then
+              try "fill $r" sudo cp -R src/ mnt/
+              sudo ls -laR mnt > "out/files-$r.txt" 2>&1
+              tell mnt "out/told-$r.txt"
+            else note "FAIL mount $r"; fi
+            down
+            try "image $r" hdiutil convert "udf$r.dmg" -format UDTO -o "out/forks-$r"
+
+            # The same with known numbers written in it by hand, and what the Mac reads of them.
+            try "patch $r" python3 patch.py "out/forks-$r.cdr" "out/patched-$r.cdr"
+            if up "out/patched-$r.cdr" -o rdonly; then tell mnt "out/told-patched-$r.txt"; else note "FAIL mount patched $r"; fi
+            down
+          done
+          h() { local n=$1; shift; hdiutil makehybrid "$@" -o "out/$n.iso" src; }
+          try "hybrid udf" h hybrid-udf -udf
+          try "hybrid udf of a volume" h hybrid-udf-volume -udf -udf-volume-name SAMPLES
+          try "hybrid hfs iso udf" h hybrid-hfs-iso-udf -hfs -iso -joliet -udf
+          for n in hybrid-udf hybrid-hfs-iso-udf; do
+            if up "out/$n.iso" -o rdonly; then tell mnt "out/told-$n.txt"; else note "FAIL mount $n"; fi
+            down
+          done
+          ls -l out >> out/log.txt
+          tar -czf udf-mac.tar.gz out
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: "udf-${{ matrix.os }}", path: udf-mac.tar.gz, compression-level: 0, retention-days: 7 }
