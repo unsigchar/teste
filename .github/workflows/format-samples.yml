@@ -1,0 +1,424 @@
+# Makes, with the tools of each system, samples of the formats that 7-Zip reads and this computer
+# cannot write: cpio, ar, .Z, .lzma, Base64, Intel HEX, CramFS, xar, CHM, OLE documents, programs of
+# every system (PE, ELF, Mach-O, COFF, TE), images of Android, LVM and UEFI, SWF and FLV.
+# Everything in them is made up here, but for the firmware, which is the one of Ubuntu's packages.
+# Goes in `.github/workflows/` of a repository. What cannot be made is told as FAIL in the `log.txt`
+# of each download, and the rest goes on. Only the OK lines count.
+name: format-samples
+
+on: workflow_dispatch
+
+permissions: {}
+
+env:
+  # The files that go into the archives. `python3 originals.py FOLDER`
+  SOURCE: |
+    import os, random, sys
+    root = sys.argv[1]
+    rng = random.Random(1)
+    def put(name, data):
+        path = os.path.join(root, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(data)
+    text = b"".join(b"%06d the quick brown fox jumps over the lazy dog\n" % n for n in range(3000))
+    noise = rng.randbytes(90000)
+    put("tree/text.txt", text)
+    put("tree/noise.bin", noise)
+    put("tree/zeros.bin", bytes(300000))
+    put("tree/empty.txt", b"")
+    put("tree/odd.txt", b"odd")
+    put("tree/folder/deep/bottom.txt", b"at the bottom\n" * 50)
+    put("tree/" + "long-name-" + "abcdefghij" * 8 + ".txt", b"long\n")
+    put("big.bin", (text + noise) * 4)
+  # A program with no system around it, for every processor.
+  PROGRAM: |
+    int table[64] = {1, 2, 3};
+    int blank[256];
+    const char words[] = "some words that are only read";
+    int add(int a, int b) { return a + b + table[a & 63]; }
+    int more(int a) { blank[a & 255] = add(a, 1); return blank[a & 255]; }
+    int _start(void) { return more(3); }
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Samples
+        shell: bash
+        run: |
+          set +e -u
+          export LC_ALL=C.UTF-8 DEBIAN_FRONTEND=noninteractive
+          root=$PWD; out=$root/out; src=$root/src; mkdir -p $out work tools
+          note() { echo "$*" | tee -a $out/log.txt; }
+          try() { local what="$1"; shift; if "$@" >>$out/log.txt 2>&1; then note "OK   $what"; else note "FAIL $what"; fi; }
+          # The sample is not empty and DECODER SAMPLE gives ORIGINAL.
+          same() { local s="$1" o="$2"; shift 2; if [ -s "$s" ] && "$@" "$s" 2>>$out/log.txt | cmp -s - "$o"; then note "OK   ${s#$out/}"; else note "FAIL ${s#$out/}"; fi; }
+          has() { if [ -s "$1" ]; then note "OK   ${1#$out/}"; else note "FAIL ${1#$out/}"; fi; }
+          sudo apt-get update >/dev/null
+          # One by one: a name that is not there would stop them all.
+          for p in ncompress cpio libarchive-tools binutils llvm clang lld srecord fp-utils ovmf qemu-efi-aarch64 qemu-efi-arm ffmpeg android-sdk-libsparse-utils lvm2 g++-multilib gcc-mingw-w64-x86-64 gcc-mingw-w64-i686 7zip unar uuid-dev nasm python3-setuptools; do
+            sudo apt-get install -y --no-install-recommends $p >work/apt.txt 2>&1 || { note "FAIL package $p"; tail -3 work/apt.txt >> $out/log.txt; }
+          done
+          sudo apt-get install -y --no-install-recommends libreoffice-writer-nogui libreoffice-calc-nogui libreoffice-impress-nogui >work/apt.txt 2>&1 || note "FAIL package libreoffice"
+          printf '%s\n' "$SOURCE" > originals.py; python3 originals.py $src
+          printf '%s\n' "$PROGRAM" > work/program.c
+          (cd $src && find . -type f -print0 | sort -z | xargs -0 sha256sum) > $out/sums.txt
+          mkdir -p $out/originals; tar -czf $out/originals/src.tar.gz -C $src .
+          seven=$(command -v 7z || command -v 7zz); tree=$src/tree
+
+          # ---- .Z, with every width of its codes, and as compress 2.0 had it (no code to start again)
+          d=$out/z; mkdir -p $d
+          for b in 9 10 11 12 13 14 15 16; do
+            compress -b $b -c $src/big.bin > $d/bits-$b.bin.Z; same $d/bits-$b.bin.Z $src/big.bin uncompress -c
+          done
+          compress -C -c $src/big.bin > $d/no-blocks.bin.Z; same $d/no-blocks.bin.Z $src/big.bin uncompress -c
+          for f in empty.txt odd.txt zeros.bin noise.bin; do compress -f -c $tree/$f > $d/$f.Z; same $d/$f.Z $tree/$f uncompress -c; done
+          tar -C $src -cf - tree | compress -c > $d/tree.tar.Z; has $d/tree.tar.Z
+
+          # ---- .lzma, and .lzma86 by the code of 7-Zip
+          d=$out/lzma; mkdir -p $d
+          for l in 0 6 9e; do xz --format=lzma -$l -c $src/big.bin > $d/xz-$l.bin.lzma; same $d/xz-$l.bin.lzma $src/big.bin xz --format=lzma -dc; done
+          for o in lc=0,lp=2,pb=0 lc=4,lp=0,pb=4 dict=4096 dict=100000 dict=3MiB; do
+            xz --format=lzma --lzma1=preset=6,$o -c $src/big.bin > "$d/xz-$o.bin.lzma"; same "$d/xz-$o.bin.lzma" $src/big.bin xz --format=lzma -dc
+          done
+          xz --format=lzma -c $tree/empty.txt > $d/empty.txt.lzma; same $d/empty.txt.lzma $tree/empty.txt xz --format=lzma -dc
+          tar -C $src -cf - tree | xz --format=lzma -c > $d/tree.tar.lzma; has $d/tree.tar.lzma
+          try "7-Zip: source" git clone -q --depth 1 https://github.com/ip7z/7zip tools/7zip
+          cat > work/lzma86.c <<'EOF'
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include "7zTypes.h"
+          #include "Lzma86.h"
+          int main(int argc, char **argv) {
+            size_t size = 1 << 26, made = size;
+            unsigned char *from = malloc(size), *to = malloc(size);
+            FILE *f = fopen(argv[1], "rb");
+            size = fread(from, 1, size, f);
+            if (Lzma86_Encode(to, &made, from, size, 5, 1 << 20, atoi(argv[3]))) return 1;
+            f = fopen(argv[2], "wb");
+            return fwrite(to, 1, made, f) != made || fclose(f);
+          }
+          EOF
+          c=tools/7zip/C
+          try "lzma86: built" gcc -O2 -w -DZ7_ST -I$c -o tools/lzma86 work/lzma86.c $c/Lzma86Enc.c $c/LzmaEnc.c $c/Bra86.c $c/LzFind.c $c/LzFindOpt.c $c/CpuArch.c $c/Alloc.c
+          cp /bin/ls $out/originals/program
+          for m in 0 1 2; do try "lzma86 filter $m" tools/lzma86 $out/originals/program $d/filter-$m.lzma86 $m; done
+
+          # ---- PPMd, by the programs of its author, when his site gives them
+          d=$out/ppmd; mkdir -p $d
+          for v in ppmdh ppmdh1 ppmdi1 ppmdi2 ppmdj ppmdj1; do
+            mkdir -p tools/$v
+            if curl -fsSL -m 60 http://www.compression.ru/ds/$v.rar -o tools/$v.rar && (cd tools/$v && unar -q -D ../$v.rar) >>$out/log.txt 2>&1; then
+              (cd tools/$v && find . -iname '*.cpp' | grep -vi -e test | xargs g++ -m32 -O1 -w -fpermissive -std=gnu++98 -o ppmd) >>$out/log.txt 2>&1
+              for o in 2 6 16; do
+                for f in text.txt noise.bin zeros.bin; do
+                  cp $tree/$f work/$f; (cd work && rm -f *.pmd && ../tools/$v/ppmd e -o$o -m10 $f) >>$out/log.txt 2>&1
+                  p=$(ls work/*.pmd 2>/dev/null | head -1); [ -n "$p" ] && cp "$p" $d/$v-order$o-$f.pmd; has $d/$v-order$o-$f.pmd
+                done
+              done
+            else note "FAIL $v: not fetched"; fi
+          done
+
+          # ---- cpio: every form, by two programs, with links, folders and a device
+          d=$out/cpio; mkdir -p $d
+          cp -a $tree work/linked; ln work/linked/text.txt work/linked/again.txt; ln -s text.txt work/linked/way; mkfifo work/linked/pipe; sudo mknod work/linked/device c 1 3
+          for h in bin odc newc crc tar ustar hpbin hpodc; do
+            (cd work && find linked | sort | sudo cpio -o -H $h) > $d/gnu-$h.cpio 2>>$out/log.txt; has $d/gnu-$h.cpio
+          done
+          for h in bin odc newc pwb; do (cd work && sudo bsdtar --format $h -cf - linked) > $d/bsd-$h.cpio 2>>$out/log.txt; has $d/bsd-$h.cpio; done
+          (cd work && find linked | cpio -o -H newc | gzip) > $d/newc.cpio.gz 2>>$out/log.txt; has $d/newc.cpio.gz
+          # Two together, as the first disk of Linux has them.
+          cat $d/gnu-newc.cpio $d/gnu-odc.cpio > $d/two.cpio; has $d/two.cpio
+
+          # ---- ar: of each kind, the thin one, and what a machine of the other order of bytes writes
+          d=$out/ar; mkdir -p $d; cd work
+          for n in one two a_name_that_does_not_fit_in_its_field; do sed "s/add/add_$n/g;s/more/more_$n/g;s/table/table_$n/g;s/blank/blank_$n/g;s/words/words_$n/g;s/_start/start_$n/g" program.c > $n.c; gcc -c $n.c; done
+          ar rcs $d/gnu.a one.o two.o a_name*.o; ar rcST $d/no-symbols-thin.a one.o; ar rcsT $d/thin.a one.o two.o; ar qcS $d/twice.a one.o one.o; ar rc $d/empty.a
+          for k in gnu bsd darwin coff; do llvm-ar --format=$k rcs $d/llvm-$k.a one.o two.o a_name*.o; done
+          x86_64-w64-mingw32-gcc -shared -nostdlib -Wl,-e,0 -Wl,--out-implib,$d/mingw-import.dll.a -o one.dll one.c
+          echo 'pub fn one() -> u32 { 1 }' > small.rs; rustc --crate-type rlib -o $d/libsmall.rlib small.rs; rustc --crate-type staticlib -C panic=abort -o huge.a small.rs
+          (cd $tree && ar rc $d/files.ar text.txt noise.bin empty.txt odd.txt long-name-*); cd $root
+          for f in $d/*; do has $f; done
+          try "s390x: emulated" sudo docker run --privileged --rm tonistiigi/binfmt --install s390x
+          mkdir -p $out/big-endian; cp work/program.c $out/big-endian/
+          try "s390x: made" sudo docker run --rm --platform linux/s390x -v $src:/src:ro -v $out/big-endian:/out debian:stable sh -ec '
+            apt-get update >/dev/null; apt-get install -y --no-install-recommends cpio gcc libc6-dev >/dev/null
+            cd /src; for h in bin odc newc crc; do find tree | sort | cpio -o -H $h > /out/$h.cpio; done
+            cd /tmp; gcc -c /out/program.c; ar rcs /out/s390x.a program.o; gcc -shared -nostdlib -o /out/s390x.so /out/program.c'
+
+          # ---- Base64 and Intel HEX
+          d=$out/base64; mkdir -p $d
+          base64 $tree/noise.bin > $d/lines.b64; same $d/lines.b64 $tree/noise.bin base64 -d
+          base64 -w0 $tree/noise.bin > $d/one-line.b64; same $d/one-line.b64 $tree/noise.bin base64 -d
+          openssl base64 -in $tree/text.txt | sed 's/$/\r/' > $d/openssl-crlf.b64; has $d/openssl-crlf.b64
+          base64 $tree/odd.txt > $d/odd.b64; has $d/odd.b64; tar -C $src -cz tree | base64 > $d/tree.tgz.b64; has $d/tree.tgz.b64
+          d=$out/ihex; mkdir -p $d
+          h() { local n=$1; shift; objcopy -I binary -O ihex "$@" $d/$n.hex 2>>$out/log.txt; has $d/$n.hex; }
+          h noise $tree/noise.bin; h at-08000000 --change-addresses 0x08000000 $tree/noise.bin; h odd $tree/odd.txt
+          s() { local n=$1; shift; srec_cat "$@" >>$out/log.txt 2>&1; has $d/$n.hex; }
+          s pieces $tree/odd.txt -binary -offset 0x100 $tree/noise.bin -binary -offset 0x20000 -o $d/pieces.hex -intel
+          s segments $tree/noise.bin -binary -o $d/segments.hex -intel -address-length=3
+          s wide $tree/noise.bin -binary -o $d/wide.hex -intel -line-length=80
+          s start $tree/odd.txt -binary -o $d/start.hex -intel -execution-start-address=0x1000
+
+          # ---- CramFS
+          d=$out/cramfs; mkdir -p $d
+          c() { local n=$1; shift; sudo mkfs.cramfs "$@" work/linked $d/$n.cramfs >>$out/log.txt 2>&1; has $d/$n.cramfs; }
+          c little -N little; c big -N big; c holes -z; c name -n SAMPLES; c edition -e 7; c blocks-8k -b 8192; c padded -p
+
+          # ---- CHM, by Free Pascal
+          d=$out/chm; mkdir -p $d work/help/pictures
+          for n in 1 2 3; do (echo "<html><head><title>Page $n</title></head><body>"; for k in $(seq 400); do echo "<p>Paragraph $k of page $n</p>"; done; echo "</body></html>") > work/help/page$n.html; done
+          cp $tree/noise.bin work/help/pictures/noise.png
+          printf '[OPTIONS]\nCompatibility=1.1 or later\nCompiled file=pascal.chm\nDefault topic=page1.html\nTitle=Samples\n\n[FILES]\npage1.html\npage2.html\npage3.html\npictures/noise.png\n' > work/help/help.hhp
+          (cd work/help && chmcmd help.hhp) >>$out/log.txt 2>&1; cp work/help/pascal.chm $d/; has $d/pascal.chm; tar -czf $out/originals/help.tar.gz -C work help
+
+          # ---- OLE documents
+          d=$out/ole; mkdir -p $d
+          for n in 1 2 3 4 5; do echo "$n,line $n,$((n * n))"; done > work/sheet.csv; head -200 $tree/text.txt > work/words.txt
+          office() { try "office $1 $2" timeout 240 soffice --headless --convert-to "$2" --outdir $d work/$1; }
+          office words.txt doc; office sheet.csv xls; office words.txt odt
+          printf '<html><body><h1>One</h1><p>words</p><h1>Two</h1></body></html>' > work/slides.html
+          try "office slides" timeout 240 soffice --headless --infilter="impress_html_Import" --convert-to ppt --outdir $d work/slides.html
+          for f in $d/*; do has $f; done
+
+          # ---- ELF of every processor: object, library and program; with debug data, packed or not
+          d=$out/elf; mkdir -p $d
+          for t in x86_64 i386 aarch64 aarch64_be armv7 armeb mips mipsel mips64 mips64el powerpc powerpc64 powerpc64le riscv32 riscv64 s390x sparcv9 loongarch64 hexagon m68k; do
+            clang --target=$t-linux-gnu -g -fPIC -ffreestanding -c work/program.c -o $d/$t.o 2>>$out/log.txt; has $d/$t.o
+            ld.lld -shared -o $d/$t.so $d/$t.o 2>>$out/log.txt; ld.lld -o $d/$t.elf $d/$t.o 2>>$out/log.txt
+          done
+          gcc -g -o $d/linked work/one.c -shared -fPIC; gcc -g -gz=zlib -shared -fPIC -o $d/debug-zlib.so work/one.c; gcc -g -gz=zstd -shared -fPIC -o $d/debug-zstd.so work/one.c
+          cp $d/linked $d/stripped; strip $d/stripped; cp $d/linked $d/no-sections; strip --strip-section-headers $d/no-sections 2>>$out/log.txt
+          (cat $d/linked; echo "words after the program") > $d/tail
+          gcc -mx32 -c work/one.c -o $d/x32.o 2>>$out/log.txt; find $d -size 0 -delete; ls $d >> $out/log.txt
+
+          # ---- PE and COFF by MinGW and by LLVM
+          d=$out/pe-linux; mkdir -p $d
+          printf '1 RCDATA "%s"\n1 VERSIONINFO\nFILEVERSION 1,2,3,4\nBEGIN\nBLOCK "StringFileInfo"\nBEGIN\nBLOCK "040904b0"\nBEGIN\nVALUE "FileDescription", "Samples"\nEND\nEND\nEND\n' $tree/odd.txt > work/r.rc
+          for t in i686 x86_64; do
+            $t-w64-mingw32-windres work/r.rc work/r-$t.o; $t-w64-mingw32-gcc -g -nostdlib -Wl,-e,0 -shared -o $d/$t-debug.dll work/program.c work/r-$t.o 2>>$out/log.txt
+            $t-w64-mingw32-gcc -c work/program.c -o $d/$t.obj; $t-w64-mingw32-gcc -nostdlib -Wl,--subsystem,10 -Wl,-e,_start -Wl,-e,add -o $d/$t.efi work/program.c 2>>$out/log.txt
+          done
+          for t in aarch64 armv7 i386 x86_64 arm64ec; do clang --target=$t-pc-windows-msvc -c work/program.c -o $d/llvm-$t.obj 2>>$out/log.txt; done
+          for f in $d/*; do has $f; done
+
+          # ---- UEFI: the firmware of Ubuntu, and TE, sections and a capsule by the tools of EDK2
+          d=$out/uefi; mkdir -p $d
+          cp -L /usr/share/OVMF/*.fd $d/ 2>>$out/log.txt; cp -L /usr/share/AAVMF/*.fd $d/ 2>>$out/log.txt; cp -L /usr/share/ovmf/*.fd $d/ 2>>$out/log.txt
+          try "EDK2: source" git clone -q --depth 1 https://github.com/tianocore/edk2 tools/edk2
+          (cd tools/edk2 && git submodule update -q --init --depth 1 BaseTools/Source/C/BrotliCompress/brotli) >>$out/log.txt 2>&1
+          make -C tools/edk2/BaseTools/Source/C -j4 > work/edk2.txt 2>&1 || { note "FAIL EDK2: built"; tail -30 work/edk2.txt >> $out/log.txt; }
+          bin=$root/tools/edk2/BaseTools/Source/C/bin; e=$out/pe-linux/x86_64.efi
+          try "TE" $bin/GenFw -e DXE_DRIVER -t -o $d/x86_64.te $e
+          try "TE of 32 bits" $bin/GenFw -e DXE_DRIVER -t -o $d/i686.te $out/pe-linux/i686.efi
+          sec() { local n=$1; shift; try "section $n" $bin/GenSec -o $d/$n.sec "$@"; }
+          sec pe -s EFI_SECTION_PE32 $e; sec raw -s EFI_SECTION_RAW $tree/text.txt; sec name -s EFI_SECTION_USER_INTERFACE -n Sample; sec version -s EFI_SECTION_VERSION -n 1.0
+          sec tiano -s EFI_SECTION_COMPRESSION -c PI_STD $d/pe.sec $d/name.sec; sec plain -s EFI_SECTION_COMPRESSION -c PI_NONE $d/pe.sec $d/name.sec
+          $bin/LzmaCompress -e -o work/pe.lzma $d/pe.sec >>$out/log.txt 2>&1
+          sec lzma -s EFI_SECTION_GUID_DEFINED -g EE4E5898-3914-4259-9D6E-DC7BD79403CF -r PROCESSING_REQUIRED work/pe.lzma
+          for k in pe tiano plain lzma; do
+            i=$((${i:-0} + 1))
+            try "file $k" $bin/GenFfs -t EFI_FV_FILETYPE_DRIVER -g 1111111$i-2222-3333-4444-555555555555 -o $d/$k.ffs -i $d/$k.sec -i $d/name.sec -i $d/version.sec
+          done
+          { printf '[options]\nEFI_BLOCK_SIZE = 0x1000\nEFI_NUM_BLOCKS = 0x80\n[attributes]\nEFI_FVB2_ALIGNMENT_16 = TRUE\nEFI_ERASE_POLARITY = 1\nEFI_READ_STATUS = TRUE\nEFI_FILE_SYSTEM_GUID = 8c8ce578-8a3d-4f1c-9935-896185c32dd3\n[files]\n'; for k in pe tiano plain lzma; do echo "EFI_FILE_NAME = $d/$k.ffs"; done; } > work/fv.inf
+          try "volume" $bin/GenFv -i work/fv.inf -o $d/volume.fv
+          printf '[options]\nEFI_CAPSULE_GUID = 3B6686BD-0D76-4030-B70E-B5519E2FC5A0\nEFI_CAPSULE_HEADER_SIZE = 0x20\nEFI_CAPSULE_FLAGS = PersistAcrossReset\n[files]\nEFI_FILE_NAME = %s\n' $d/volume.fv > work/cap.inf
+          try "capsule" $bin/GenFv -p -i work/cap.inf -o $d/volume.cap
+          ls -l $d >> $out/log.txt
+
+          # ---- Android: sparse, signed (AVB) and boot images, by its own tools
+          d=$out/android; mkdir -p $d
+          truncate -s 32M work/system.img; mkfs.ext4 -q -d $tree -L system work/system.img; (cat $tree/noise.bin; head -c 8000000 /dev/zero | tr '\0' 'x'; head -c 12000000 /dev/zero) > work/raw.img; truncate -s 24M work/raw.img
+          for n in system raw; do try "sparse $n" img2simg work/$n.img $d/$n.simg; done
+          try "sparse, blocks of 64K" img2simg work/raw.img $d/raw-64k.simg 65536
+          (cd work && sha256sum system.img raw.img) > $out/android-sums.txt; gzip -9c work/system.img > $out/originals/system.img.gz
+          g() { curl -fsSL "https://android.googlesource.com/$1?format=TEXT" | base64 -d > tools/$2; }
+          g platform/external/avb/+/refs/heads/main/avbtool.py avbtool.py; g platform/system/tools/mkbootimg/+/refs/heads/main/mkbootimg.py mkbootimg.py
+          openssl genrsa -out work/key.pem 2048 2>/dev/null
+          cp work/system.img $d/system-avb.img; truncate -s 32M $d/system-avb.img
+          try "avb: tree of sums" python3 tools/avbtool.py add_hashtree_footer --partition_name system --partition_size 41943040 --image $d/system-avb.img --key work/key.pem --algorithm SHA256_RSA2048 --do_not_generate_fec
+          head -c 2000000 $src/big.bin > $d/boot-avb.img; try "avb: one sum" python3 tools/avbtool.py add_hash_footer --partition_name boot --partition_size 4194304 --image $d/boot-avb.img
+          try "avb: vbmeta" python3 tools/avbtool.py make_vbmeta_image --output $d/vbmeta.img --key work/key.pem --algorithm SHA256_RSA2048 --include_descriptors_from_image $d/system-avb.img
+          for v in 0 1 2; do try "boot $v" python3 tools/mkbootimg.py --header_version $v --kernel $tree/noise.bin --ramdisk $out/cpio/newc.cpio.gz --dtb $tree/odd.txt --cmdline words -o $d/boot-v$v.img; done
+
+          # ---- LVM: one volume, one in two pieces, one over two disks, one striped
+          d=$out/lvm; mkdir -p $d
+          truncate -s 40M $d/alone.img $d/first.img $d/second.img
+          a=$(sudo losetup -f --show $d/alone.img); b=$(sudo losetup -f --show $d/first.img); c=$(sudo losetup -f --show $d/second.img)
+          try "LVM alone" sudo sh -ec "pvcreate -q $a; vgcreate -q alone $a; lvcreate -q -y -n plain -L 8M alone; lvcreate -q -y -n between -L 4M alone; lvextend -q -L 16M alone/plain"
+          try "LVM of two" sudo sh -ec "pvcreate -q $b $c; vgcreate -q both $b $c; lvcreate -q -y -n across -L 48M both; lvcreate -q -y -i 2 -I 64k -n stripes -L 8M both"
+          for v in alone/plain alone/between both/across both/stripes; do
+            sudo mkfs.ext4 -q -d $tree /dev/$v 2>>$out/log.txt; (sudo cat /dev/$v | sha256sum | sed "s,-,$v,") >> $out/lvm-sums.txt
+          done
+          sync; sudo vgchange -an >>$out/log.txt 2>&1; sudo losetup -D
+
+          # ---- SWF and FLV
+          d=$out/flash; mkdir -p $d
+          v="-f lavfi -i testsrc=size=160x120:rate=10:duration=2"; s="-f lavfi -i sine=frequency=440:duration=2:sample_rate=44100"
+          f() { local n=$1; shift; try "$n" ffmpeg -v error -y "$@" $d/$n; }
+          f movie.swf $v $s -c:v flv -c:a libmp3lame; f picture.swf $v -c:v flv
+          f movie.flv $v $s -c:v flv -c:a libmp3lame; f h264.flv $v $s -c:v libx264 -c:a aac; f sound.flv $s -c:a libmp3lame; f silent.flv $v -c:v flashsv; f pcm.flv $v $s -c:v flv -c:a pcm_s16le; f adpcm.flv $s -c:a adpcm_swf
+          python3 - $d >>$out/log.txt 2>&1 <<'EOF'
+          import lzma, struct, sys, zlib
+          d = sys.argv[1]
+          whole = open(d + "/movie.swf", "rb").read()
+          body = whole[8:]
+          open(d + "/zlib.swf", "wb").write(b"CWS" + whole[3:8] + zlib.compress(body, 9))
+          packed = lzma.compress(body, format=lzma.FORMAT_ALONE)
+          open(d + "/lzma.swf", "wb").write(b"ZWS\x0d" + whole[4:8] + struct.pack("<I", len(packed) - 13) + packed[:5] + packed[13:])
+          EOF
+          has $d/zlib.swf; has $d/lzma.swf
+
+          # What 7-Zip of this machine says of each.
+          "$seven" | head -3 > $out/seven.txt; find $out -type f -not -path '*/originals/*' | sort | while read -r f; do "$seven" t "$f" >/dev/null 2>&1; echo "$? ${f#$out/}"; done >> $out/seven.txt
+          dpkg-query -W ncompress cpio libarchive-tools binutils llvm srecord fp-utils ovmf ffmpeg lvm2 xz-utils > $out/versions.txt 2>/dev/null
+          sudo chown -R "$(id -u)" $out; tar -czf linux-formats.tar.gz -C $root out
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: linux-formats, path: linux-formats.tar.gz, compression-level: 0, retention-days: 7 }
+
+  macos:
+    # Intel: the ones of ARM failed before.
+    runs-on: macos-15-intel
+    timeout-minutes: 25
+    steps:
+      - name: Samples
+        shell: bash
+        run: |
+          set +e -u
+          export LC_ALL=en_US.UTF-8
+          root=$PWD; out=$root/out; src=$root/src; mkdir -p $out work
+          note() { echo "$*" | tee -a $out/log.txt; }
+          try() { local what="$1"; shift; if "$@" >>$out/log.txt 2>&1; then note "OK   $what"; else note "FAIL $what"; fi; }
+          sw_vers | tee $out/log.txt; xcodebuild -version | tee -a $out/log.txt
+          printf '%s\n' "$SOURCE" > originals.py; python3 originals.py $src; printf '%s\n' "$PROGRAM" > work/program.c
+          (cd $src && find . -type f -print0 | sort -z | xargs -0 shasum -a 256) > $out/sums.txt
+
+          # ---- xar, with every compression and sum, and packages for the installer
+          d=$out/xar; mkdir -p $d; cp -R $src/tree work/tree; ln work/tree/text.txt work/tree/again.txt; ln -s text.txt work/tree/way; xattr -w user.note "a note" work/tree/odd.txt
+          for c in none gzip bzip2 lzma xz; do try "xar $c" xar -cf $d/$c.xar --compression $c -C work tree; done
+          for s in none md5 sha1 sha256 sha512; do try "xar sum $s" xar -cf $d/sum-$s.xar --toc-cksum $s --file-cksum $s -C work tree; done
+          try "xar links" xar -cf $d/links.xar --link-same -C work tree
+          mkdir -p work/scripts; printf '#!/bin/sh\necho after\n' > work/scripts/postinstall; chmod +x work/scripts/postinstall
+          for c in legacy latest; do try "pkg $c" pkgbuild --quiet --compression $c --root work/tree --scripts work/scripts --identifier org.example.samples --version 1.0 --min-os-version 12.0 $d/component-$c.pkg; done
+          try "product" productbuild --quiet --package $d/component-legacy.pkg $d/product.pkg
+          for f in $d/*; do xar -tf $f > "$out/list-$(basename $f).txt" 2>&1; done
+
+          # ---- Mach-O of each kind, alone and several together
+          d=$out/macho; mkdir -p $d
+          for a in x86_64 arm64; do
+            try "object $a" clang -arch $a -g -c work/program.c -o $d/$a.o
+            try "library $a" clang -arch $a -g -dynamiclib -o $d/$a.dylib work/program.c
+            try "bundle $a" clang -arch $a -bundle -o $d/$a.bundle work/program.c
+            try "program $a" sh -c "echo 'int main(void) { return 0; }' | clang -arch $a -x c - -o $d/$a"
+            libtool -static -o $d/$a.a $d/$a.o 2>>$out/log.txt
+          done
+          for t in i386-apple-macos10.13 armv7-apple-ios9 arm64_32-apple-watchos8 arm64e-apple-ios15; do try "object $t" clang -target $t -ffreestanding -c work/program.c -o $d/$t.o; done
+          for k in o dylib a; do try "universal $k" lipo -create $d/x86_64.$k $d/arm64.$k -output $d/universal.$k; done
+          try "universal of 64 bits" lipo -fat64 -create $d/x86_64 $d/arm64 -output $d/universal-64
+          try "universal of four" lipo -create $d/x86_64.o $d/arm64.o $d/i386-*.o $d/armv7-*.o -output $d/universal-four.o
+          cp $d/x86_64 $d/signed; try "signed" codesign -f -s - $d/signed; cp $d/arm64.dylib $d/stripped.dylib; strip -x $d/stripped.dylib
+
+          # ---- What pax and ar of a Mac write
+          d=$out/bsd; mkdir -p $d
+          for f in cpio bcpio sv4cpio sv4crc ustar pax; do (cd work && pax -w -x $f tree) > $d/pax-$f 2>>$out/log.txt; [ -s $d/pax-$f ] && note "OK   pax $f" || note "FAIL pax $f"; done
+          (cd work/tree && ar -rc $d/bsd.a text.txt noise.bin odd.txt empty.txt long-name-*) 2>>$out/log.txt; [ -s $d/bsd.a ] && note "OK   ar" || note "FAIL ar"
+          tar -czf mac-formats.tar.gz out
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: mac-formats, path: mac-formats.tar.gz, compression-level: 0, retention-days: 7 }
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Samples
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'; $PSNativeCommandUseErrorActionPreference = $false
+          $root = "$PWD"; $out = "$root\out"; New-Item -ItemType Directory -Force $out, work, "$out\pe", "$out\coff", "$out\lib", "$out\chm" | Out-Null
+          function Note($text) { $text | Tee-Object -Append "$out\log.txt" }
+          function Has($path) { if ((Test-Path $path) -and (Get-Item $path).Length) { Note "OK   $($path.Substring($out.Length + 1))" } else { Note "FAIL $($path.Substring($out.Length + 1))" } }
+          [IO.File]::WriteAllText("$root\originals.py", $env:SOURCE); python originals.py src
+          # Something of every kind of resource, in two languages.
+          [IO.File]::WriteAllText("$root\work\program.c", ($env:PROGRAM -replace '_start', 'start'))
+          python -c "import struct,random; r=random.Random(2); p=bytes(v for y in range(32) for x in range(32) for v in (x*8,y*8,(x+y)*4)); h=struct.pack('<IiiHHIIiiII',40,32,32,1,24,0,len(p),0,0,0,0); open(r'work\p.bmp','wb').write(b'BM'+struct.pack('<IHHI',54+len(p),0,0,54)+h+p); i=struct.pack('<IiiHHIIiiII',40,32,64,1,24,0,len(p)+128,0,0,0,0)+p+bytes(128); open(r'work\i.ico','wb').write(struct.pack('<HHH',0,1,1)+struct.pack('<BBBBHHII',32,32,0,0,1,24,len(i),22)+i); open(r'work\c.cur','wb').write(struct.pack('<HHH',0,2,1)+struct.pack('<BBBBHHII',32,32,0,0,3,4,len(i),22)+i)"
+          Set-Content work\r.rc -Encoding ascii @'
+          #include <winver.h>
+          #include <windows.h>
+          1 ICON "i.ico"
+          2 CURSOR "c.cur"
+          3 BITMAP "p.bmp"
+          4 RCDATA "..\\src\\tree\\text.txt"
+          NAMED RCDATA "..\\src\\tree\\noise.bin"
+          5 OWNKIND "..\\src\\tree\\odd.txt"
+          6 HTML "page.html"
+          1 24 "app.manifest"
+          7 MENU BEGIN POPUP "&File" BEGIN MENUITEM "&Open", 1 MENUITEM SEPARATOR END END
+          8 DIALOGEX 0, 0, 100, 50 STYLE WS_POPUP CAPTION "Box" FONT 8, "MS Shell Dlg" BEGIN LTEXT "Words", 1, 5, 5, 50, 10 END
+          9 ACCELERATORS BEGIN "O", 1, CONTROL, VIRTKEY END
+          STRINGTABLE BEGIN 1 "one" 2 "two\nlines" 40 "far" END
+          LANGUAGE LANG_PORTUGUESE, SUBLANG_PORTUGUESE
+          STRINGTABLE BEGIN 1 "um" 2 "dois" END
+          4 RCDATA "..\\src\\tree\\odd.txt"
+          1 VERSIONINFO FILEVERSION 1,2,3,4 PRODUCTVERSION 5,6,7,8 FILETYPE VFT_APP
+          BEGIN BLOCK "StringFileInfo" BEGIN BLOCK "040904B0" BEGIN VALUE "FileDescription", "Samples" VALUE "ProductName", "Made up" END END
+          BLOCK "VarFileInfo" BEGIN VALUE "Translation", 0x409, 1200 END END
+          '@
+          '<html>words</html>' | Set-Content work\page.html
+          '<?xml version="1.0"?><assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0"/>' | Set-Content work\app.manifest
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          foreach ($t in @(@('x86', 'x64_x86'), @('x64', 'x64'), @('arm64', 'x64_arm64'))) {
+            $a, $set = $t
+            Set-Content work\make.cmd @"
+          call "$vs\VC\Auxiliary\Build\vcvarsall.bat" $set
+          cd /d $root\work
+          rc /nologo /fo r.res r.rc
+          cl /nologo /c /Zi /Fd$a.pdb /Foplain.obj program.c
+          cl /nologo /c /bigobj /Fobig.obj program.c
+          cl /nologo /c /GL /Foltcg.obj program.c
+          copy plain.obj $out\coff\$a.obj
+          copy big.obj $out\coff\$a-bigobj.obj
+          copy ltcg.obj $out\coff\$a-ltcg.obj
+          copy r.res $out\coff\$a.res
+          link /nologo /nodefaultlib /entry:start /subsystem:console /debug /pdbaltpath:%%_PDB%% /out:$out\pe\$a.exe plain.obj r.res
+          link /nologo /nodefaultlib /noentry /dll /export:add /export:more /implib:$out\lib\$a-import.lib /out:$out\pe\$a.dll plain.obj
+          link /nologo /nodefaultlib /entry:start /subsystem:efi_application /out:$out\pe\$a.efi plain.obj
+          link /nologo /nodefaultlib /entry:start /subsystem:native /driver /out:$out\pe\$a.sys plain.obj
+          link /nologo /nodefaultlib /noentry /dll /out:$out\pe\$a-only-resources.dll r.res /machine:$a
+          copy plain.obj a_name_that_does_not_fit_in_its_field.obj
+          lib /nologo /out:$out\lib\$a.lib plain.obj a_name_that_does_not_fit_in_its_field.obj
+          "@
+            cmd /c work\make.cmd *>> "$out\log.txt"
+            foreach ($f in "pe\$a.exe", "pe\$a.dll", "pe\$a.efi", "pe\$a.sys", "pe\$a-only-resources.dll", "coff\$a.obj", "coff\$a-bigobj.obj", "coff\$a-ltcg.obj", "coff\$a.res", "lib\$a.lib", "lib\$a-import.lib") { Has "$out\$f" }
+          }
+          # One of .NET, one signed by a certificate made here, and one with something after it.
+          $csc = "$env:windir\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+          'class P { static void Main() { } }' | Set-Content work\p.cs
+          & $csc /nologo "/resource:src\tree\text.txt" "/out:$out\pe\dotnet.exe" work\p.cs *>> "$out\log.txt"; Has "$out\pe\dotnet.exe"
+          $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=Samples' -CertStoreLocation Cert:\CurrentUser\My
+          Copy-Item "$out\pe\x64.exe" "$out\pe\signed.exe"; Set-AuthenticodeSignature "$out\pe\signed.exe" $cert *>> "$out\log.txt"
+          if ((Get-Item "$out\pe\signed.exe").Length -gt (Get-Item "$out\pe\x64.exe").Length) { Note 'OK   pe\signed.exe' } else { Note 'FAIL pe\signed.exe' }
+          $bytes = [IO.File]::ReadAllBytes("$out\pe\x64.exe") + [IO.File]::ReadAllBytes("$root\src\tree\noise.bin"); [IO.File]::WriteAllBytes("$out\pe\tail.exe", $bytes); Has "$out\pe\tail.exe"
+
+          # The compiler of help of Microsoft, from Chocolatey (which takes it from archive.org).
+          choco install html-help-workshop -y --no-progress *>> "$out\log.txt"
+          $hhc = "${env:ProgramFiles(x86)}\HTML Help Workshop\hhc.exe"; New-Item -ItemType Directory work\help | Out-Null
+          foreach ($n in 1..3) { "<html><head><title>Page $n</title></head><body>$((1..400 | % { "<p>Paragraph $_ of page $n</p>" }) -join "`r`n")</body></html>" | Set-Content "work\help\page$n.html" }
+          Copy-Item src\tree\noise.bin work\help\noise.png
+          foreach ($v in '1.0', '1.1 or later') {
+            $name = "help-$($v.Substring(0, 3)).chm"
+            "[OPTIONS]`r`nCompatibility=$v`r`nCompiled file=$name`r`nDefault topic=page1.html`r`nFull-text search=Yes`r`nTitle=Samples`r`n[FILES]`r`npage1.html`r`npage2.html`r`npage3.html`r`nnoise.png`r`n" | Set-Content work\help\help.hhp -Encoding ascii
+            Push-Location work\help; if (Test-Path $hhc) { & $hhc help.hhp *>> "$out\log.txt" }; Pop-Location
+            if (Test-Path "work\help\$name") { Copy-Item "work\help\$name" "$out\chm\" }; Has "$out\chm\$name"
+          }
+          Copy-Item -Recurse work\help "$out\chm\source"
+          Get-ChildItem -Recurse -File $out, src | Get-FileHash | ForEach-Object { "$($_.Hash)  $($_.Path.Substring($root.Length + 1))" } | Set-Content "$out\sums.txt"
+          exit 0
+      # A plain folder: a .tar.gz of this system arrived cut short once, with no error.
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: windows-formats, path: out, retention-days: 7 }
