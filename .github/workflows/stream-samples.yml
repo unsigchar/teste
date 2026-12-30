@@ -1,0 +1,305 @@
+# Makes the samples of LZ4, LZ5, Lizard, Brotli, LZO, Snappy and LZFSE, on their own, in tars and
+# inside 7z, that this computer cannot. And has the original programs open what Binsmithy made: that
+# is in a folder `made`, put at the root of the repository; without it that part is left out.
+# Everything in them is made up here. Goes in `.github/workflows/` of a repository.
+# Every sample is read back by its own tool and compared; what fails is told in the `log.txt` of the
+# download, and the rest goes on. Only OK lines prove a sample.
+name: stream-samples
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+env:
+  # The originals, the same on every system. `originals.py FOLDER`
+  SOURCE: |
+    import os, random, sys
+    root = sys.argv[1]
+    rng = random.Random(1)
+    def put(name, data):
+        path = os.path.join(root, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(data)
+    words = b"the quick brown fox jumps over lazy dog while seven green birds sing about rain".split()
+    text = b"".join(b"%06d " % n + b" ".join(rng.choices(words, k=9)) + b"\r\n" for n in range(4000))
+    noise = rng.randbytes(90000)
+    put("one/text.txt", text)
+    put("one/noise.bin", noise)
+    put("one/zeros.bin", bytes(300000))
+    put("one/empty.txt", b"")
+    put("one/byte.txt", b"x")
+    put("one/short.txt", b"a short text, a short text, a short text\n")
+    # The same again from farther than 16 bits tell, in more than one block.
+    put("one/big.bin", (text + noise) * 6)
+    put("tree/text.txt", text)
+    put("tree/noise.bin", noise)
+    put("tree/empty.txt", b"")
+    put("tree/folder/deep/bottom.txt", b"at the bottom\n" * 50)
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y lz4 lzop brotli lzfse libsnappy-dev build-essential autoconf automake libtool pkg-config
+      - name: Samples
+        shell: bash
+        run: |
+          set +e -u
+          export LC_ALL=C.UTF-8
+          root=$PWD
+          out=$root/out
+          src=$root/src
+          mkdir -p $out work tools
+          printf '%s\n' "$SOURCE" > originals.py
+          python3 originals.py $src
+          one=$src/one
+          note() { echo "$*" | tee -a $out/log.txt; }
+          try() { local what="$1"; shift; if "$@" >>$out/log.txt 2>&1; then note "OK   $what"; else note "FAIL $what"; fi; }
+          # unpack KIND FILE: what the original program takes out of it, to the output.
+          unpack() {
+            case $1 in
+              lz4) lz4 -q -dc "$2" ;;
+              lz5) $lz5 -q -dc "$2" ;;
+              liz) $lizard -q -dc "$2" ;;
+              br) brotli -dc "$2" ;;
+              lzo) lzop -q -dc "$2" ;;
+              sz) $snzip -dc "$2" ;;
+              lzfse) lzfse -decode -i "$2" ;;
+              *) return 1 ;;
+            esac
+          }
+          # same SAMPLE ORIGINAL [KIND]: the sample is not empty and gives the original.
+          same() {
+            local kind="${3:-${1##*.}}"
+            if [ -s "$1" ] && unpack $kind "$1" 2>>$out/log.txt | cmp - "$2" 2>>$out/log.txt; then note "OK   ${1#$root/}"; else note "FAIL ${1#$root/}"; fi
+          }
+          (cd $src && find . -type f -print0 | sort -z | xargs -0 sha256sum) > $out/sums.txt
+          dpkg-query -W lz4 lzop brotli lzfse libsnappy-dev > $out/versions.txt
+
+          # ---- the programs that no package has
+          try "LZ5 1.5: fetched and built" bash -c "git clone -q --depth 1 --branch v1.5 https://github.com/inikep/lizard tools/lz5 && make -C tools/lz5/programs lz5 CFLAGS='-O2 -w'"
+          try "Lizard 2.1: fetched and built" bash -c "git clone -q --depth 1 --branch v2.1 https://github.com/inikep/lizard tools/lizard && make -C tools/lizard/programs lizard CFLAGS='-O2 -w'"
+          try "snzip 1.0.5: fetched and built" bash -c "git clone -q --depth 1 --branch v1.0.5 https://github.com/kubo/snzip tools/snzip && cd tools/snzip && ./autogen.sh && ./configure && make"
+          lz5=$root/tools/lz5/programs/lz5
+          lizard=$root/tools/lizard/programs/lizard
+          snzip=$root/tools/snzip/snzip
+          $snzip -h >> $out/versions.txt 2>&1
+
+          # ---- LZ5 1.5
+          d=$out/lz5; mkdir -p $d
+          m() { local name="$1" f="$2"; shift 2; $lz5 -q -c "$@" $one/$f > $d/$name.lz5 2>>$out/log.txt; same $d/$name.lz5 $one/$f; }
+          for l in 1 3 6 9 12 15; do m level-$l text.txt -$l; m level-$l-big big.bin -$l; done
+          for b in 1 2 3 4 5; do m block-$b big.bin -9 -B$b; done
+          m linked big.bin -9 -B1 -BD
+          m content-size text.txt --content-size
+          m no-sum text.txt --no-frame-crc
+          for f in noise.bin zeros.bin empty.txt byte.txt short.txt; do m ${f%.*} $f -9; done
+
+          # ---- Lizard: 10 to 19 as LZ4, 20 to 29 its own, and 30 to 49 the same two with Huffman
+          d=$out/lizard; mkdir -p $d
+          m() { local name="$1" f="$2"; shift 2; $lizard -q -c "$@" $one/$f > $d/$name.liz 2>>$out/log.txt; same $d/$name.liz $one/$f; }
+          for l in 10 15 19 20 25 29 30 35 39 40 45 49; do m level-$l text.txt -$l; m level-$l-big big.bin -$l; done
+          for b in 1 2 3 4 5; do m block-$b big.bin -45 -B$b; done
+          m linked big.bin -45 -B1 -BD
+          m content-size text.txt -45 --content-size
+          m no-sum text.txt -45 --no-frame-crc
+          for f in noise.bin zeros.bin empty.txt byte.txt short.txt; do m ${f%.*} $f -45; done
+
+          # ---- Brotli
+          d=$out/brotli; mkdir -p $d
+          m() { local name="$1" f="$2"; shift 2; brotli -c "$@" $one/$f > $d/$name.br 2>>$out/log.txt; same $d/$name.br $one/$f; }
+          for q in 0 1 2 5 9 11; do m quality-$q text.txt -q $q; m quality-$q-big big.bin -q $q; done
+          for w in 10 16 24; do m window-$w big.bin -q 9 -w $w; done
+          m large-window big.bin -q 9 --large_window=28
+          for f in noise.bin zeros.bin empty.txt byte.txt short.txt; do m ${f%.*} $f; done
+
+          # ---- LZO, by lzop: 1 is LZO1X-1(15), 2 to 6 LZO1X-1 and 7 to 9 LZO1X-999
+          d=$out/lzop; mkdir -p $d
+          m() { local name="$1" f="$2"; shift 2; lzop -q -c "$@" $one/$f > $d/$name.lzo 2>>$out/log.txt; same $d/$name.lzo $one/$f; }
+          for l in 1 3 6 7 9; do m level-$l text.txt -$l; m level-$l-big big.bin -$l; done
+          m crc32 text.txt --crc32
+          m no-sum text.txt -F
+          m no-name text.txt -n
+          for f in noise.bin zeros.bin empty.txt byte.txt short.txt; do m ${f%.*} $f; done
+          lzop -q -f -P -o $d/path.lzo src/one/text.txt 2>>$out/log.txt; same $d/path.lzo $one/text.txt
+          # Several files, one after the other, each with its name.
+          (cd $one && lzop -q -c text.txt noise.bin) > $d/two-files.lzo
+          cat $one/text.txt $one/noise.bin > work/two; same $d/two-files.lzo work/two
+
+          # ---- Snappy: "framing2" is the frame that its authors tell of; the others are not of `.sz`
+          d=$out/snappy; mkdir -p $d $d/other-frames
+          m() { local name="$1" f="$2"; shift 2; $snzip -c "$@" $one/$f > $d/$name.sz 2>>$out/log.txt; same $d/$name.sz $one/$f; }
+          for f in text.txt big.bin noise.bin zeros.bin empty.txt byte.txt short.txt; do m ${f%.*} $f -t framing2; done
+          for t in framing hadoop-snappy raw iwa snzip snappy-java snappy-in-java comment-43; do
+            $snzip -c -t $t $one/text.txt > $d/other-frames/$t.bin 2>>$out/log.txt
+            if [ -s $d/other-frames/$t.bin ] && $snzip -dc -t $t < $d/other-frames/$t.bin 2>>$out/log.txt | cmp -s - $one/text.txt
+            then note "OK   snappy/other-frames/$t"; else note "FAIL snappy/other-frames/$t"; fi
+          done
+
+          # ---- LZFSE, by Apple's own source (small ones go as LZVN)
+          d=$out/lzfse; mkdir -p $d
+          for f in text.txt big.bin noise.bin zeros.bin byte.txt short.txt; do
+            lzfse -encode -i $one/$f -o $d/${f%.*}.lzfse 2>>$out/log.txt; same $d/${f%.*}.lzfse $one/$f
+          done
+
+          # ---- the tar of each
+          d=$out/tar; mkdir -p $d
+          tar -C $src -cf work/tree.tar tree
+          lz4 -q -c work/tree.tar > $d/tree.tar.lz4
+          lz4 -q -l -c work/tree.tar > $d/legacy.tar.lz4
+          $lz5 -q -c work/tree.tar > $d/tree.tar.lz5
+          $lizard -q -45 -c work/tree.tar > $d/tree.tar.liz
+          brotli -c work/tree.tar > $d/tree.tar.br
+          lzop -q -c work/tree.tar > $d/tree.tar.lzo
+          $snzip -t framing2 -c work/tree.tar > $d/tree.tar.sz
+          lzfse -encode -i work/tree.tar -o $d/tree.tar.lzfse
+          for f in $d/*; do same $f work/tree.tar; done
+
+          # ---- what Binsmithy made, opened by the original programs
+          if [ -d made ]; then
+            for f in made/streams/*/*; do
+              name=$(basename $f)
+              same $root/$f made/originals/one/${name%.*}
+            done
+            for f in made/tar/*; do
+              rm -rf work/x; mkdir -p work/x
+              if unpack ${f##*.} $f 2>>$out/log.txt | tar -C work/x -xf - 2>>$out/log.txt && diff -r work/x/tree made/originals/tree >>$out/log.txt 2>&1
+              then note "OK   $f"; else note "FAIL $f"; fi
+            done
+          else note "FAIL made: there is no such folder, so nothing of Binsmithy was opened"; fi
+
+          cp -r $src $out/originals
+          tar -C $out -czf linux-streams.tar.gz .
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: linux-streams, path: linux-streams.tar.gz, compression-level: 0, retention-days: 7 }
+
+  # LZFSE and LZ4 as macOS itself makes them.
+  mac:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Samples
+        shell: bash
+        run: |
+          set +e -u
+          root=$PWD; out=$root/out; one=$root/src/one
+          mkdir -p $out work
+          printf '%s\n' "$SOURCE" > originals.py
+          python3 originals.py $root/src
+          note() { echo "$*" | tee -a $out/log.txt; }
+          # same SAMPLE ORIGINAL ALGORITHM
+          same() {
+            rm -f work/back
+            compression_tool -decode -a $3 -i "$1" -o work/back 2>>$out/log.txt
+            if [ -s "$1" ] && cmp work/back "$2" 2>>$out/log.txt; then note "OK   ${1#$root/}"; else note "FAIL ${1#$root/}"; fi
+          }
+          sw_vers > $out/versions.txt
+          for a in lzfse lz4 brotli; do
+            mkdir -p $out/$a
+            for f in text.txt big.bin noise.bin zeros.bin byte.txt short.txt; do
+              compression_tool -encode -a $a -i $one/$f -o $out/$a/$f.$a 2>>$out/log.txt
+              same $out/$a/$f.$a $one/$f $a
+            done
+          done
+          for f in made/streams/*/*.lzfse; do
+            [ -f "$f" ] || { note "FAIL made: no .lzfse of Binsmithy"; break; }
+            name=$(basename $f); name=${name%.*}
+            # There is no empty one for it: it takes a file of nothing as a failure.
+            [ -s made/originals/one/$name ] && same $root/$f made/originals/one/$name lzfse
+          done
+          cp -r src $out/originals
+          tar -C $out -czf mac-streams.tar.gz .
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: mac-streams, path: mac-streams.tar.gz, compression-level: 0, retention-days: 7 }
+
+  # The methods of 7-Zip ZS. Nothing is installed: its installer is only unpacked.
+  windows:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+      - name: Samples
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $root = (Get-Location).Path
+          $out = "$root\out"
+          New-Item -ItemType Directory -Force "$out\7z", "$out\streams", "$root\tools" | Out-Null
+          Set-Content originals.py $env:SOURCE -Encoding utf8
+          python originals.py "$root\src"
+          $src = "$root\src"
+          function Add-Note($text) { Write-Host $text; Add-Content "$out\log.txt" $text -Encoding utf8 }
+          function Add-Result($good, $what) { if ($good) { Add-Note "OK   $what" } else { Add-Note "FAIL $what" } }
+          # Whether two folders have the same files.
+          function Test-Same($one, $two) {
+              $sums = foreach ($folder in $one, $two) {
+                  $base = (Resolve-Path $folder).Path
+                  (Get-ChildItem $base -Recurse -File | Sort-Object FullName | ForEach-Object { "$($_.FullName.Substring($base.Length)) $((Get-FileHash $_.FullName).Hash)" }) -join "`n"
+              }
+              $sums[0] -and $sums[0] -eq $sums[1]
+          }
+          $url = 'https://github.com/7-Zip-ZS/7-Zip-zstd/releases/download/v26.05-v1.5.7-R1/7z26.05-zstd-x64.exe'
+          curl.exe -fsSL -o "$root\tools\zs.exe" $url
+          $sum = (Get-FileHash "$root\tools\zs.exe").Hash
+          Add-Note "7-Zip ZS sha256 $sum"
+          if ($sum -eq '430e398037520a52a35dedf45472eb3ea62073b7bf53bfdd37d2b663f50f5530') { 7z x -y "-o$root\tools\zs" "$root\tools\zs.exe" | Out-Null }
+          $zs = "$root\tools\zs\7z.exe"
+          if (Test-Path $zs) {
+              & $zs i | Set-Content "$out\versions.txt" -Encoding utf8
+              function Add-Seven($name, $folder, [string[]]$switches) {
+                  Push-Location $src
+                  & $zs a -t7z @switches "$out\7z\$name.7z" $folder | Add-Content "$out\log.txt"
+                  Pop-Location
+                  & $zs t -psenha "$out\7z\$name.7z" | Add-Content "$out\log.txt"
+                  Add-Result ($LASTEXITCODE -eq 0) "7z/$name.7z"
+                  & $zs l -slt -psenha "$out\7z\$name.7z" | Select-String '^Method' | Select-Object -First 2 | ForEach-Object Line | Add-Content "$out\log.txt"
+              }
+              $levels = @{ zstd = 1, 11, 22; brotli = 0, 5, 11; lz4 = 1, 6, 12; lz5 = 1, 8, 15; lizard = 10, 19, 20, 29, 30, 39, 40, 49 }
+              foreach ($m in $levels.Keys | Sort-Object) {
+                  foreach ($l in $levels[$m]) { Add-Seven "$m-$l" 'one' @("-m0=$m", "-mx=$l", '-mmt=1') }
+                  Add-Seven "$m-threads" 'one' @("-m0=$m", '-mmt=4')
+                  Add-Seven "$m-not-solid" 'tree' @("-m0=$m", '-ms=off')
+                  Add-Seven "$m-bcj" 'tree' @('-m0=bcj', "-m1=$m")
+                  Add-Seven "$m-password" 'tree' @("-m0=$m", '-psenha', '-mhe=on')
+              }
+              foreach ($t in 'zst', 'br', 'lz4', 'lz5', 'liz') {
+                  $kind = @{ zst = 'zstd'; br = 'brotli'; lz4 = 'lz4'; lz5 = 'lz5'; liz = 'lizard' }[$t]
+                  foreach ($threads in 1, 4) {
+                      $path = "$out\streams\threads-$threads-big.bin.$t"
+                      & $zs a "-t$kind" "-mmt=$threads" $path "$src\one\big.bin" | Add-Content "$out\log.txt"
+                      & $zs t $path | Add-Content "$out\log.txt"
+                      Add-Result ($LASTEXITCODE -eq 0) "streams/threads-$threads-big.bin.$t"
+                  }
+              }
+
+              # ---- what Binsmithy made, opened by 7-Zip ZS
+              if (Test-Path "$root\made") {
+                  foreach ($file in Get-ChildItem "$root\made\7z\*.7z") {
+                      $to = "$root\work\$($file.BaseName)"
+                      & $zs x -y -psenha "-o$to" $file.FullName | Add-Content "$out\log.txt"
+                      $good = $LASTEXITCODE -eq 0
+                      Add-Result ($good -and (Test-Same "$to\tree" "$root\made\originals\tree")) "made/7z/$($file.Name)"
+                  }
+                  foreach ($file in Get-ChildItem "$root\made\streams" -Recurse -File | Where-Object Extension -In '.br', '.lz4', '.lz5', '.liz') {
+                      $what = "made/streams/$($file.Directory.Name)/$($file.Name)"
+                      $to = "$root\work\s-$($file.Directory.Name)-$($file.Name)"
+                      & $zs x -y "-o$to" $file.FullName | Add-Content "$out\log.txt"
+                      $good = $LASTEXITCODE -eq 0
+                      $got = Get-ChildItem $to -File -ErrorAction SilentlyContinue | Select-Object -First 1
+                      $good = $good -and $got -and (Get-FileHash $got.FullName).Hash -eq (Get-FileHash "$root\made\originals\one\$($file.BaseName)").Hash
+                      Add-Result $good $what
+                  }
+              } else { Add-Result $false 'made: there is no such folder, so nothing of Binsmithy was opened' }
+          } else { Add-Result $false '7-Zip ZS: not fetched, or not the one expected' }
+          Copy-Item -Recurse $src "$out\originals"
+          # The folder goes up as it is: a tar made here once arrived cut short, with no error in the log.
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: windows-streams, path: out, retention-days: 7 }
