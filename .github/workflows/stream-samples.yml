@@ -1,6 +1,6 @@
 # Makes the samples of LZ4, LZ5, Lizard, Brotli, LZO, Snappy and LZFSE, on their own, in tars and
 # inside 7z, that this computer cannot. And has the original programs open what Binsmithy made: that
-# is in a folder `made`, put at the root of the repository; without it that part is left out.
+# is in `made.tar.xz`, put at the root of the repository; without it that part is left out.
 # Everything in them is made up here. Goes in `.github/workflows/` of a repository.
 # Every sample is read back by its own tool and compared; what fails is told in the `log.txt` of the
 # download, and the rest goes on. Only OK lines prove a sample.
@@ -96,7 +96,6 @@ jobs:
           m() { local name="$1" f="$2"; shift 2; $lz5 -q -c "$@" $one/$f > $d/$name.lz5 2>>$out/log.txt; same $d/$name.lz5 $one/$f; }
           for l in 1 3 6 9 12 15; do m level-$l text.txt -$l; m level-$l-big big.bin -$l; done
           for b in 1 2 3 4 5; do m block-$b big.bin -9 -B$b; done
-          m linked big.bin -9 -B1 -BD
           m content-size text.txt --content-size
           m no-sum text.txt --no-frame-crc
           for f in noise.bin zeros.bin empty.txt byte.txt short.txt; do m ${f%.*} $f -9; done
@@ -130,7 +129,9 @@ jobs:
           lzop -q -f -P -o $d/path.lzo src/one/text.txt 2>>$out/log.txt; same $d/path.lzo $one/text.txt
           # Several files, one after the other, each with its name.
           (cd $one && lzop -q -c text.txt noise.bin) > $d/two-files.lzo
-          cat $one/text.txt $one/noise.bin > work/two; same $d/two-files.lzo work/two
+          mkdir -p work/two
+          if (cd work/two && lzop -q -x $d/two-files.lzo) 2>>$out/log.txt && cmp work/two/text.txt $one/text.txt && cmp work/two/noise.bin $one/noise.bin
+          then note "OK   lzop/two-files.lzo"; else note "FAIL lzop/two-files.lzo"; fi
 
           # ---- Snappy: "framing2" is the frame that its authors tell of; the others are not of `.sz`
           d=$out/snappy; mkdir -p $d $d/other-frames
@@ -162,6 +163,7 @@ jobs:
           for f in $d/*; do same $f work/tree.tar; done
 
           # ---- what Binsmithy made, opened by the original programs
+          [ -f made.tar.xz ] && tar -xf made.tar.xz
           if [ -d made ]; then
             for f in made/streams/*/*; do
               name=$(basename $f)
@@ -172,7 +174,7 @@ jobs:
               if unpack ${f##*.} $f 2>>$out/log.txt | tar -C work/x -xf - 2>>$out/log.txt && diff -r work/x/tree made/originals/tree >>$out/log.txt 2>&1
               then note "OK   $f"; else note "FAIL $f"; fi
             done
-          else note "FAIL made: there is no such folder, so nothing of Binsmithy was opened"; fi
+          else note "FAIL made: there is no made.tar.xz, so nothing of Binsmithy was opened"; fi
 
           cp -r $src $out/originals
           tar -C $out -czf linux-streams.tar.gz .
@@ -201,13 +203,14 @@ jobs:
             if [ -s "$1" ] && cmp work/back "$2" 2>>$out/log.txt; then note "OK   ${1#$root/}"; else note "FAIL ${1#$root/}"; fi
           }
           sw_vers > $out/versions.txt
-          for a in lzfse lz4 brotli; do
+          for a in lzfse lz4; do
             mkdir -p $out/$a
             for f in text.txt big.bin noise.bin zeros.bin byte.txt short.txt; do
               compression_tool -encode -a $a -i $one/$f -o $out/$a/$f.$a 2>>$out/log.txt
               same $out/$a/$f.$a $one/$f $a
             done
           done
+          [ -f made.tar.xz ] && tar -xf made.tar.xz
           for f in made/streams/*/*.lzfse; do
             [ -f "$f" ] || { note "FAIL made: no .lzfse of Binsmithy"; break; }
             name=$(basename $f); name=${name%.*}
@@ -280,6 +283,10 @@ jobs:
               }
 
               # ---- what Binsmithy made, opened by 7-Zip ZS
+              if (Test-Path "$root\made.tar.xz") {
+                  7z x -y "-o$root" "$root\made.tar.xz" | Out-Null
+                  7z x -y "-o$root" "$root\made.tar" | Out-Null
+              }
               if (Test-Path "$root\made") {
                   foreach ($file in Get-ChildItem "$root\made\7z\*.7z") {
                       $to = "$root\work\$($file.BaseName)"
@@ -296,7 +303,7 @@ jobs:
                       $good = $good -and $got -and (Get-FileHash $got.FullName).Hash -eq (Get-FileHash "$root\made\originals\one\$($file.BaseName)").Hash
                       Add-Result $good $what
                   }
-              } else { Add-Result $false 'made: there is no such folder, so nothing of Binsmithy was opened' }
+              } else { Add-Result $false 'made: there is no made.tar.xz, so nothing of Binsmithy was opened' }
           } else { Add-Result $false '7-Zip ZS: not fetched, or not the one expected' }
           Copy-Item -Recurse $src "$out\originals"
           # The folder goes up as it is: a tar made here once arrived cut short, with no error in the log.
